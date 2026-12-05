@@ -1,0 +1,1345 @@
+import base64
+import io
+import json
+import math
+import os
+import traceback
+import uuid
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
+
+import inspect
+
+import folder_paths
+import comfy.model_management
+import comfy.nested_tensor
+import comfy.samplers
+import comfy.sd
+import comfy.utils
+import nodes as comfy_nodes
+
+try:
+    import cv2
+except Exception:
+    cv2 = None
+
+try:
+    import av
+except Exception:
+    av = None
+
+try:
+    from server import PromptServer
+    from aiohttp import web
+except Exception:
+    PromptServer = None
+    web = None
+
+
+LOG_PREFIX = "[ComfyUI-H3-Edit]"
+
+_SAM3_MODEL_CACHE = {}
+_TRACK_CACHE = {}
+
+
+def _send_progress(node_id, stage, progress):
+    if PromptServer is None or node_id is None:
+        return
+    try:
+        PromptServer.instance.send_sync(
+            "h3_edit_progress",
+            {
+                "node_id": str(node_id),
+                "stage": str(stage),
+                "progress": float(max(0.0, min(1.0, progress))),
+            },
+        )
+    except Exception:
+        pass
+
+
+def _resolve_video_path(video_name: str) -> str:
+    if not video_name:
+        return ""
+    v = str(video_name).strip()
+    if os.path.isfile(v):
+        return v
+    for getter in (
+        folder_paths.get_input_directory,
+        folder_paths.get_temp_directory,
+        folder_paths.get_output_directory,
+    ):
+        try:
+            d = getter()
+            cand = os.path.join(d, v)
+            if os.path.isfile(cand):
+                return cand
+        except Exception:
+            pass
+    try:
+        cand = folder_paths.get_annotated_filepath(v)
+        if cand and os.path.isfile(cand):
+            return cand
+    except Exception:
+        pass
+    return ""
+
+
+def _read_video_frames(video_path: str, max_frames: int = 0):
+    if not video_path or not os.path.isfile(video_path):
+        raise FileNotFoundError(f"Video file not found: {video_path}")
+
+    frames = []
+    fps = 24.0
+
+    if av is not None:
+        try:
+            container = av.open(video_path)
+            vstream = container.streams.video[0]
+            if vstream.average_rate is not None:
+                fps = float(vstream.average_rate)
+            elif vstream.base_rate is not None:
+                fps = float(vstream.base_rate)
+            for i, frame in enumerate(container.decode(vstream)):
+                if max_frames > 0 and i >= max_frames:
+                    break
+                frames.append(frame.to_ndarray(format="rgb24"))
+            container.close()
+        except Exception as e:
+            print(f"{LOG_PREFIX} PyAV decode fallback to OpenCV: {e}")
+            frames = []
+
+    if not frames:
+        if cv2 is None:
+            raise RuntimeError("Neither PyAV nor OpenCV is available to read video.")
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            raise RuntimeError(f"Failed to open video: {video_path}")
+        cap_fps = cap.get(cv2.CAP_PROP_FPS)
+        if cap_fps and cap_fps > 0.1:
+            fps = float(cap_fps)
+        idx = 0
+        while True:
+            ret, bgr = cap.read()
+            if not ret:
+                break
+            frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            idx += 1
+            if max_frames > 0 and idx >= max_frames:
+                break
+        cap.release()
+
+    if not frames:
+        raise RuntimeError(f"Video contains 0 readable frames: {video_path}")
+
+    arr = np.stack(frames, axis=0).astype(np.float32) / 255.0
+    h, w = arr.shape[1], arr.shape[2]
+    return torch.from_numpy(arr), float(fps), int(w), int(h)
+
+
+def _read_single_frame_at_time(video_path: str, time_sec: float):
+    if not video_path or not os.path.isfile(video_path):
+        raise FileNotFoundError(f"Video not found: {video_path}")
+
+    if cv2 is not None:
+        cap = cv2.VideoCapture(video_path)
+        if cap.isOpened():
+            fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            target_idx = max(0, int(round(max(0.0, time_sec) * fps)))
+            if total > 0:
+                target_idx = min(target_idx, total - 1)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+            ret, bgr = cap.read()
+            cap.release()
+            if ret and bgr is not None:
+                return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), target_idx, float(fps)
+
+    frames, fps, _, _ = _read_video_frames(video_path)
+    target_idx = max(0, min(frames.shape[0] - 1, int(round(max(0.0, time_sec) * fps))))
+    rgb = (frames[target_idx].numpy() * 255.0).clip(0, 255).astype(np.uint8)
+    return rgb, target_idx, fps
+
+
+def _extract_audio(video_path: str):
+    if av is None or not video_path or not os.path.isfile(video_path):
+        return None
+    try:
+        container = av.open(video_path)
+        if not container.streams.audio:
+            container.close()
+            return None
+        astream = container.streams.audio[0]
+        sr = int(astream.rate or 44100)
+        resampler = av.AudioResampler(format="fltp", layout="stereo", rate=sr)
+        chunks = []
+        for frame in container.decode(astream):
+            out_frames = resampler.resample(frame)
+            if not isinstance(out_frames, list):
+                out_frames = [out_frames]
+            for of in out_frames:
+                if of is None:
+                    continue
+                arr = of.to_ndarray()
+                if arr.ndim == 1:
+                    arr = np.stack([arr, arr], axis=0)
+                elif arr.shape[0] == 1:
+                    arr = np.repeat(arr, 2, axis=0)
+                chunks.append(arr.astype(np.float32))
+        container.close()
+        if not chunks:
+            return None
+        wav = np.concatenate(chunks, axis=1)
+        return {"waveform": torch.from_numpy(wav).unsqueeze(0), "sample_rate": sr}
+    except Exception as e:
+        print(f"{LOG_PREFIX} Audio extract skipped: {e}")
+        return None
+
+
+def _slice_audio(audio_dict, start_sec: float, end_sec: float):
+    if audio_dict is None or not isinstance(audio_dict, dict):
+        return None
+    wav = audio_dict.get("waveform")
+    sr = int(audio_dict.get("sample_rate", 44100))
+    if wav is None or wav.ndim != 3:
+        return None
+    total_samples = wav.shape[-1]
+    s0 = max(0, min(total_samples, int(round(start_sec * sr))))
+    s1 = max(s0 + 1, min(total_samples, int(round(end_sec * sr))))
+    return {"waveform": wav[:, :, s0:s1].clone(), "sample_rate": sr}
+
+
+def _snap_dim(val: int, multiple: int = 32, min_val: int = 64) -> int:
+    return max(min_val, int(round(val / multiple)) * multiple)
+
+
+def _snap_h3_frames(n: int) -> int:
+    """MiniMax-H3 native frame grid: 17k + 5 (5, 22, 39, 56, 73, 90, 107, 124, ...)."""
+    if n <= 5:
+        return 5
+    k = int(math.ceil((n - 5) / 17.0))
+    return max(5, 17 * k + 5)
+
+
+def _h3_video_latent_t(aligned_frames: int) -> int:
+    """MiniMax-H3 native latent temporal length: 5k + 2 where aligned_frames = 17k + 5."""
+    k = max(0, int(round((aligned_frames - 5) / 17.0)))
+    return 5 * k + 2
+
+
+def _resize_images(images: torch.Tensor, target_w: int, target_h: int) -> torch.Tensor:
+    if images.shape[1] == target_h and images.shape[2] == target_w:
+        return images
+    x = images.permute(0, 3, 1, 2)
+    x = F.interpolate(x, size=(target_h, target_w), mode="bilinear", align_corners=False)
+    return x.permute(0, 2, 3, 1).contiguous()
+
+
+def _resize_masks(masks: torch.Tensor, target_w: int, target_h: int) -> torch.Tensor:
+    if masks.shape[1] == target_h and masks.shape[2] == target_w:
+        return masks
+    x = masks.unsqueeze(1)
+    x = F.interpolate(x, size=(target_h, target_w), mode="bilinear", align_corners=False)
+    return x.squeeze(1).contiguous()
+
+
+def _postprocess_mask_tensor(masks: torch.Tensor, grow: int = 0, blur: float = 0.0, invert: bool = False) -> torch.Tensor:
+    out = masks.detach().float().clamp(0.0, 1.0)
+    if grow != 0:
+        r = abs(int(grow))
+        k = r * 2 + 1
+        x = out.unsqueeze(1)
+        if grow > 0:
+            x = F.max_pool2d(x, kernel_size=k, stride=1, padding=r)
+        else:
+            x = -F.max_pool2d(-x, kernel_size=k, stride=1, padding=r)
+        out = x.squeeze(1)
+
+    if blur and blur > 0.05:
+        if cv2 is not None:
+            ksize = max(3, (int(round(blur)) * 2 + 1) | 1)
+            np_m = out.cpu().numpy()
+            blurred = [cv2.GaussianBlur(np_m[i], (ksize, ksize), sigmaX=float(blur) * 0.5) for i in range(np_m.shape[0])]
+            out = torch.from_numpy(np.stack(blurred, axis=0)).to(out.device, dtype=out.dtype)
+        else:
+            r = max(1, int(round(blur)))
+            k = r * 2 + 1
+            out = F.avg_pool2d(out.unsqueeze(1), kernel_size=k, stride=1, padding=r).squeeze(1)
+
+    if invert:
+        out = 1.0 - out
+    return out.clamp(0.0, 1.0)
+
+
+def _find_node_class(candidate_names):
+    mappings = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {}) or {}
+    for name in candidate_names:
+        if name in mappings:
+            return name, mappings[name]
+    lower_map = {k.lower(): (k, v) for k, v in mappings.items()}
+    for name in candidate_names:
+        hit = lower_map.get(name.lower())
+        if hit:
+            return hit
+    return None, None
+
+
+def _unwrap_node_output(res):
+    if hasattr(res, "result"):
+        res = res.result
+    if isinstance(res, dict) and "result" in res:
+        res = res["result"]
+    if not isinstance(res, (tuple, list)):
+        return (res,)
+    return res
+
+
+def _get_callable_param_names(node_cls):
+    if hasattr(node_cls, "execute") and callable(getattr(node_cls, "execute")):
+        try:
+            sig = inspect.signature(node_cls.execute)
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if not has_varkw:
+                return set(sig.parameters.keys())
+        except Exception:
+            pass
+    try:
+        itypes = node_cls.INPUT_TYPES()
+        all_keys = set()
+        for sec in ("required", "optional", "hidden"):
+            if isinstance(itypes.get(sec), dict):
+                all_keys.update(itypes[sec].keys())
+        return all_keys
+    except Exception:
+        return set()
+
+
+def _call_comfy_node(node_cls, **kwargs):
+    # ComfyUI V3 io.ComfyNode exposes classmethod execute(...)
+    if hasattr(node_cls, "execute") and callable(getattr(node_cls, "execute")):
+        exec_fn = getattr(node_cls, "execute")
+        valid_kwargs = dict(kwargs)
+        try:
+            sig = inspect.signature(exec_fn)
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if not has_varkw:
+                valid_kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        except Exception:
+            pass
+        return _unwrap_node_output(exec_fn(**valid_kwargs))
+
+    inst = node_cls()
+    fn_name = getattr(node_cls, "FUNCTION", "execute")
+    fn = getattr(inst, fn_name)
+    valid_kwargs = dict(kwargs)
+    try:
+        sig = inspect.signature(fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if not has_varkw:
+            valid_kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        else:
+            keys = _get_callable_param_names(node_cls)
+            if keys:
+                valid_kwargs = {k: v for k, v in kwargs.items() if k in keys}
+    except Exception:
+        pass
+    return _unwrap_node_output(fn(**valid_kwargs))
+
+
+def _load_sam3_checkpoint(ckpt_name: str):
+    if not ckpt_name or ckpt_name == "None":
+        return None, None
+    if ckpt_name in _SAM3_MODEL_CACHE:
+        return _SAM3_MODEL_CACHE[ckpt_name]
+
+    _, loader_cls = _find_node_class(["CheckpointLoaderSimple"])
+    if loader_cls is None:
+        raise RuntimeError("CheckpointLoaderSimple not found in ComfyUI.")
+    res = _call_comfy_node(loader_cls, ckpt_name=ckpt_name)
+    sam_model, sam_clip = res[0], res[1]
+    _SAM3_MODEL_CACHE[ckpt_name] = (sam_model, sam_clip)
+    return sam_model, sam_clip
+
+
+def _ensure_prompt_server_progress_attrs():
+    """Ensure PromptServer.instance has progress hook attributes when called from HTTP routes before any prompt runs."""
+    if PromptServer is None:
+        return
+    srv = getattr(PromptServer, "instance", None)
+    if srv is None:
+        return
+    for attr in ("last_prompt_id", "last_node_id", "client_id"):
+        if not hasattr(srv, attr):
+            try:
+                setattr(srv, attr, None)
+            except Exception:
+                pass
+
+
+def _run_native_sam3_track(images_bhwc: torch.Tensor, sam3_prompt: str, sam3_checkpoint: str = "None", sam3_threshold: float = 0.50) -> torch.Tensor:
+    _ensure_prompt_server_progress_attrs()
+    b, h, w, _ = images_bhwc.shape
+    if not sam3_prompt or not sam3_prompt.strip():
+        return torch.ones((b, h, w), dtype=torch.float32)
+
+    if not sam3_checkpoint or sam3_checkpoint == "None":
+        raise RuntimeError("SAM 3.1 checkpoint is required for SAM 3.1 segmentation.")
+    sam3_model, sam3_clip = _load_sam3_checkpoint(sam3_checkpoint)
+
+    _, clip_enc_cls = _find_node_class(["CLIPTextEncode"])
+    if clip_enc_cls is None:
+        raise RuntimeError("CLIPTextEncode node not found.")
+    cond_res = _call_comfy_node(clip_enc_cls, clip=sam3_clip, text=sam3_prompt.strip())
+    conditioning = cond_res[0]
+
+    _, track_cls = _find_node_class([
+        "SAM3_VideoTrack",
+        "SAM3VideoTrack",
+        "RunSAM3VideoTrack",
+        "SAM3_VideoSegmentation",
+        "SAM3Track",
+    ])
+    if track_cls is None:
+        raise RuntimeError("Native SAM 3.1 tracking node (SAM3_VideoTrack) not found in NODE_CLASS_MAPPINGS.")
+
+    thr = max(0.01, min(0.99, float(sam3_threshold)))
+    track_res = _call_comfy_node(
+        track_cls,
+        model=sam3_model,
+        sam3_model=sam3_model,
+        images=images_bhwc,
+        image=images_bhwc,
+        video=images_bhwc,
+        conditioning=conditioning,
+        positive=conditioning,
+        prompt=sam3_prompt.strip(),
+        text=sam3_prompt.strip(),
+        score_threshold=thr,
+        confidence_threshold=thr,
+        detection_threshold=thr,
+        threshold=thr,
+    )
+
+    mask_tensor = None
+    track_obj = track_res[0] if isinstance(track_res, (tuple, list)) else track_res
+    if isinstance(track_obj, torch.Tensor) and track_obj.ndim in (3, 4):
+        mask_tensor = track_obj
+    else:
+        _, to_mask_cls = _find_node_class(["SAM3_TrackToMask", "SAM3TrackToMask", "SAM3MaskFromTrack"])
+        if to_mask_cls is None:
+            if isinstance(track_res, (tuple, list)):
+                for item in track_res:
+                    if isinstance(item, torch.Tensor) and item.ndim in (3, 4):
+                        mask_tensor = item
+                        break
+            if mask_tensor is None:
+                raise RuntimeError("SAM3_TrackToMask node not found.")
+        else:
+            m_res = _call_comfy_node(
+                to_mask_cls,
+                track_data=track_obj,
+                track=track_obj,
+                tracks=track_obj,
+                sam3_track=track_obj,
+                video_track=track_obj,
+                images=images_bhwc,
+            )
+            mask_tensor = m_res[0] if isinstance(m_res, (tuple, list)) else m_res
+
+    if mask_tensor is None:
+        return torch.zeros((b, h, w), dtype=torch.float32)
+
+    if mask_tensor.ndim == 4:
+        if mask_tensor.shape[-1] == 1:
+            mask_tensor = mask_tensor.squeeze(-1)
+        elif mask_tensor.shape[1] == 1:
+            mask_tensor = mask_tensor.squeeze(1)
+        else:
+            mask_tensor = mask_tensor.max(dim=1).values
+    elif mask_tensor.ndim == 2:
+        mask_tensor = mask_tensor.unsqueeze(0)
+
+    mask_tensor = mask_tensor.detach().cpu().float().clamp(0.0, 1.0)
+    if mask_tensor.shape[0] != b:
+        if mask_tensor.shape[0] > b:
+            mask_tensor = mask_tensor[:b]
+        else:
+            pad = mask_tensor[-1:].repeat(b - mask_tensor.shape[0], 1, 1)
+            mask_tensor = torch.cat([mask_tensor, pad], dim=0)
+    if mask_tensor.shape[1] != h or mask_tensor.shape[2] != w:
+        mask_tensor = _resize_masks(mask_tensor, w, h)
+    return mask_tensor
+
+
+def _mask_to_png_b64(mask_hw_u8: np.ndarray) -> str:
+    pil = Image.fromarray(mask_hw_u8, mode="L")
+    buf = io.BytesIO()
+    pil.save(buf, format="PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _apply_native_context_windows(model, enabled: bool, context_length: int, context_overlap: int, fuse_method: str, freenoise: bool):
+    """Applies MiniMax-H3 native Context Windows (17k+5 -> 5k+2 latent_t, STATIC_STANDARD) — NOT CCW."""
+    if not enabled:
+        return model
+    try:
+        from comfy import context_windows as cw
+    except Exception as e:
+        print(f"{LOG_PREFIX} Native comfy.context_windows unavailable, skipping: {e}")
+        return model
+
+    aligned_len = _snap_h3_frames(max(22, int(context_length)))
+    aligned_ov = _snap_h3_frames(max(5, int(context_overlap)))
+    ctx_len_lat = _h3_video_latent_t(aligned_len)
+    ctx_ov_lat = min(_h3_video_latent_t(aligned_ov), max(2, ctx_len_lat - 5))
+
+    m = model.clone()
+    try:
+        schedule = cw.get_matching_context_schedule(cw.ContextSchedules.STATIC_STANDARD)
+        fuse = cw.get_matching_fuse_method(fuse_method)
+        m.model_options["context_handler"] = cw.IndexListContextHandler(
+            context_schedule=schedule,
+            fuse_method=fuse,
+            context_length=ctx_len_lat,
+            context_overlap=ctx_ov_lat,
+            context_stride=1,
+            closed_loop=False,
+            freenoise=bool(freenoise),
+        )
+        cw.create_prepare_sampling_wrapper(m)
+        if bool(freenoise):
+            cw.create_sampler_sample_wrapper(m)
+        print(
+            f"{LOG_PREFIX} Native Context Windows applied: "
+            f"len={aligned_len}f ({ctx_len_lat} lat), ov={aligned_ov}f ({ctx_ov_lat} lat), "
+            f"fuse={fuse_method}, freenoise={bool(freenoise)}"
+        )
+        return m
+    except Exception as e:
+        print(f"{LOG_PREFIX} Native context window patch warning: {e}")
+        return model
+
+
+def _run_deflicker(images: torch.Tensor, optical_flow_model, strength: float) -> torch.Tensor:
+    if strength <= 0.001 or images.shape[0] < 3 or optical_flow_model is None:
+        return images
+    _, df_cls = _find_node_class(["VideoDeflicker", "MiniMaxH3Deflicker", "OpticalFlowDeflicker"])
+    if df_cls is not None:
+        try:
+            res = _call_comfy_node(
+                df_cls,
+                images=images,
+                image=images,
+                optical_flow_model=optical_flow_model,
+                flow_model=optical_flow_model,
+                strength=float(strength),
+                blending_strength=float(strength),
+            )
+            return res[0]
+        except Exception as e:
+            print(f"{LOG_PREFIX} VideoDeflicker skipped: {e}")
+    return images
+
+
+def _encode_prompt(clip, text: str):
+    tokens = clip.tokenize(text or "")
+    return clip.encode_from_tokens_scheduled(tokens)
+
+
+def _is_nested_av_latent(latent) -> bool:
+    if not isinstance(latent, dict):
+        return False
+    samples = latent.get("samples")
+    if samples is None:
+        return False
+    return isinstance(samples, comfy.nested_tensor.NestedTensor) or bool(getattr(samples, "is_nested", False))
+
+
+def _create_empty_h3_av_latent(width: int, height: int, length: int, batch_size: int = 1):
+    """Creates a valid MiniMax-H3 NestedTensor AV latent."""
+    _, empty_cls = _find_node_class(["EmptyMiniMaxH3LatentAV"])
+    if empty_cls is not None:
+        try:
+            res = _call_comfy_node(
+                empty_cls,
+                width=int(width),
+                height=int(height),
+                length=int(length),
+                batch_size=int(batch_size),
+            )
+            if res and _is_nested_av_latent(res[0]):
+                return res[0]
+        except Exception as e:
+            print(f"{LOG_PREFIX} EmptyMiniMaxH3LatentAV call warning: {e}")
+
+    try:
+        from comfy_extras.nodes_minimax_h3 import _empty_av_latent
+        av_lat, _ = _empty_av_latent(int(width), int(height), int(length), int(batch_size))
+        if _is_nested_av_latent(av_lat):
+            return av_lat
+    except Exception as e:
+        print(f"{LOG_PREFIX} _empty_av_latent fallback warning: {e}")
+
+    # Manual MiniMax-H3 NestedTensor fallback
+    aligned_f = _snap_h3_frames(int(length))
+    latent_t = _h3_video_latent_t(aligned_f)
+    audio_t = max(1, int(round((aligned_f / 24.0) * 40.0)))
+    dev = comfy.model_management.intermediate_device()
+    video = torch.zeros([int(batch_size), 24, latent_t, int(height) // 16, int(width) // 16], device=dev)
+    audio = torch.zeros([int(batch_size), 32, 2, audio_t], device=dev)
+    return {"samples": comfy.nested_tensor.NestedTensor((video, audio))}
+
+
+def _apply_h3_av_noise_mask(av_latent, sam_mask_bhw: torch.Tensor):
+    """Applies a spatial-temporal mask [F, H, W] to the video stream of an H3 AV NestedTensor latent."""
+    if sam_mask_bhw is None or not isinstance(av_latent, dict):
+        return av_latent
+    if not _is_nested_av_latent(av_latent):
+        out = dict(av_latent)
+        out["noise_mask"] = sam_mask_bhw
+        return out
+
+    members = list(av_latent["samples"].unbind())
+    video_tmpl = members[0]  # [B, C, T, LH, LW]
+    b, c, tgt_t, lh, lw = video_tmpl.shape
+
+    # Downsample mask [F, H, W] -> [1, 1, tgt_t, lh, lw]
+    m = sam_mask_bhw.detach().float().clamp(0.0, 1.0).unsqueeze(0).unsqueeze(0)  # [1, 1, F, H, W]
+    m = F.interpolate(m, size=(tgt_t, lh, lw), mode="trilinear", align_corners=False)
+    vmask = m.to(device=video_tmpl.device, dtype=video_tmpl.dtype).expand(b, c, tgt_t, lh, lw).contiguous()
+
+    mask_members = [vmask]
+    for extra in members[1:]:
+        mask_members.append(torch.zeros_like(extra))
+
+    out = dict(av_latent)
+    out["noise_mask"] = comfy.nested_tensor.NestedTensor(tuple(mask_members))
+    return out
+
+
+def _build_h3_conditioning_and_latent(
+    edit_mode: str,
+    clip,
+    prompt_text: str,
+    positive_base,
+    negative_base,
+    vae_video,
+    vae_audio,
+    draft_video: torch.Tensor,
+    fps: float,
+    ref_image=None,
+    sam_mask_draft=None,
+    mask_apply_mode: str = "post_composite",
+):
+    """
+    Constructs MiniMax-H3 V3 conditioning & AV NestedTensor latent for Pass 1.
+    Always returns a valid MiniMax H3 AV latent so MiniMaxH3AddGuide and H3 DiT never fail.
+    """
+    num_frames, h, w, _ = draft_video.shape
+    pos = None
+    neg = negative_base
+    av_latent = None
+
+    if edit_mode in ("addguide_edit", "addguide_vfx_edit"):
+        # 1. Build base conditioning & AV latent via V3 MiniMaxH3ReferenceToVideo
+        _, r2v_cls = _find_node_class(["MiniMaxH3ReferenceToVideo"])
+        if r2v_cls is not None:
+            param_names = _get_callable_param_names(r2v_cls)
+            r2v_kwargs = {
+                "clip": clip,
+                "prompt": str(prompt_text or ""),
+                "vae": vae_video,
+                "vae_video": vae_video,
+                "audio_vae": vae_audio,
+                "vae_audio": vae_audio,
+                "width": int(w),
+                "height": int(h),
+                "length": int(num_frames),
+                "batch_size": 1,
+                "ref_image_size": "match",
+            }
+            if ref_image is not None:
+                if not param_names or "ref_images" in param_names:
+                    r2v_kwargs["ref_images"] = {"ref_image_0": ref_image}
+                else:
+                    for rk in ("ref_image_0", "ref_image_1", "reference_image", "image"):
+                        if rk in param_names:
+                            r2v_kwargs[rk] = ref_image
+                            break
+            try:
+                res = _call_comfy_node(r2v_cls, **r2v_kwargs)
+                if len(res) >= 3:
+                    pos, neg, av_latent = res[0], res[1], res[2]
+                elif len(res) == 2:
+                    pos, av_latent = res[0], res[1]
+                elif len(res) == 1:
+                    pos = res[0]
+            except Exception as e:
+                print(f"{LOG_PREFIX} MiniMaxH3ReferenceToVideo init warning: {e}")
+
+        if pos is None:
+            pos = positive_base
+        if not _is_nested_av_latent(av_latent):
+            av_latent = _create_empty_h3_av_latent(w, h, num_frames, batch_size=1)
+
+        # 2. Inject source video into V3 MiniMaxH3AddGuide at frame_idx=0
+        _, addguide_cls = _find_node_class(["MiniMaxH3AddGuide"])
+        if addguide_cls is None:
+            raise RuntimeError("MiniMaxH3AddGuide node not found in ComfyUI.")
+
+        ag_res = _call_comfy_node(
+            addguide_cls,
+            positive=pos,
+            latent=av_latent,
+            vae=vae_video,
+            audio_vae=vae_audio,
+            image=draft_video,
+            frame_idx=0,
+            strength=1.0,
+        )
+        if len(ag_res) >= 3:
+            pos, neg, av_latent = ag_res[0], ag_res[1], ag_res[2]
+        elif len(ag_res) == 2:
+            pos = ag_res[0]
+            if _is_nested_av_latent(ag_res[1]):
+                av_latent = ag_res[1]
+            else:
+                neg = ag_res[1]
+        elif len(ag_res) == 1:
+            pos = ag_res[0]
+
+    elif edit_mode == "refvideo_no_lora":
+        _, r2v_cls = _find_node_class(["MiniMaxH3ReferenceToVideo"])
+        if r2v_cls is None:
+            raise RuntimeError("MiniMaxH3ReferenceToVideo node not found for refvideo_no_lora mode.")
+        param_names = _get_callable_param_names(r2v_cls)
+        r2v_kwargs = {
+            "clip": clip,
+            "prompt": str(prompt_text or ""),
+            "vae": vae_video,
+            "vae_video": vae_video,
+            "audio_vae": vae_audio,
+            "vae_audio": vae_audio,
+            "width": int(w),
+            "height": int(h),
+            "length": int(num_frames),
+            "batch_size": 1,
+            "ref_image_size": "match",
+        }
+        if not param_names or "ref_videos" in param_names:
+            r2v_kwargs["ref_videos"] = {"ref_video_0": draft_video}
+        else:
+            r2v_kwargs["ref_video_0"] = draft_video
+        if ref_image is not None:
+            if not param_names or "ref_images" in param_names:
+                r2v_kwargs["ref_images"] = {"ref_image_0": ref_image}
+            else:
+                r2v_kwargs["ref_image_0"] = ref_image
+
+        res = _call_comfy_node(r2v_cls, **r2v_kwargs)
+        if len(res) >= 3:
+            pos, neg, av_latent = res[0], res[1], res[2]
+        elif len(res) == 2:
+            pos, av_latent = res[0], res[1]
+        else:
+            pos = res[0]
+        if not _is_nested_av_latent(av_latent):
+            av_latent = _create_empty_h3_av_latent(w, h, num_frames, batch_size=1)
+
+    else:
+        # latent_inpaint (No LoRA): encode source video into video stream of H3 AV NestedTensor latent
+        pos = positive_base
+        av_latent = _create_empty_h3_av_latent(w, h, num_frames, batch_size=1)
+        members = list(av_latent["samples"].unbind())
+        video_tmpl = members[0]
+        encoded = vae_video.encode(draft_video[:, :, :, :3])
+        if encoded.ndim == 4:
+            encoded = encoded.unsqueeze(0).movedim(1, 2)
+        tgt_t = video_tmpl.shape[-3]
+        if encoded.shape[-3] > tgt_t:
+            encoded = encoded[..., :tgt_t, :, :]
+        elif encoded.shape[-3] < tgt_t:
+            pad_t = video_tmpl[..., : tgt_t - encoded.shape[-3], :, :].to(encoded.device, encoded.dtype)
+            encoded = torch.cat([encoded, pad_t], dim=-3)
+        members[0] = encoded.to(video_tmpl.device, video_tmpl.dtype)
+        av_latent = dict(av_latent)
+        av_latent["samples"] = comfy.nested_tensor.NestedTensor(tuple(members))
+
+    # Apply latent noise mask when requested
+    if sam_mask_draft is not None and (mask_apply_mode in ("latent_mask", "both") or edit_mode == "latent_inpaint"):
+        av_latent = _apply_h3_av_noise_mask(av_latent, sam_mask_draft)
+
+    return pos, neg, av_latent
+
+
+def _sample_latent(model, seed, steps, cfg, sampler_name, scheduler, positive, negative, latent, denoise=1.0):
+    res = comfy_nodes.common_ksampler(
+        model,
+        int(seed),
+        int(steps),
+        float(cfg),
+        sampler_name,
+        scheduler,
+        positive,
+        negative,
+        latent,
+        denoise=float(denoise),
+    )
+    return res[0]
+
+
+def _separate_av_latent(latent):
+    if _is_nested_av_latent(latent):
+        members = list(latent["samples"].unbind())
+        video_lat = {"samples": members[0]}
+        audio_lat = {"samples": members[1]} if len(members) > 1 else None
+        return video_lat, audio_lat
+
+    _, sep_cls = _find_node_class(["LTXVSeparateAVLatent", "MiniMaxH3SeparateAVLatent"])
+    if sep_cls is not None:
+        try:
+            res = _call_comfy_node(sep_cls, av_latent=latent, latent=latent, samples=latent)
+            if len(res) >= 2:
+                return res[0], res[1]
+        except Exception:
+            pass
+    return latent, None
+
+
+def _concat_av_latent(video_latent, audio_latent):
+    if audio_latent is None:
+        return video_latent
+    try:
+        vs = video_latent["samples"]
+        as_ = audio_latent["samples"]
+        return {"samples": comfy.nested_tensor.NestedTensor((vs, as_))}
+    except Exception:
+        pass
+    _, cat_cls = _find_node_class(["LTXVConcatAVLatent", "MiniMaxH3ConcatAVLatent"])
+    if cat_cls is not None:
+        try:
+            res = _call_comfy_node(cat_cls, video_latent=video_latent, audio_latent=audio_latent)
+            return res[0]
+        except Exception:
+            pass
+    return video_latent
+
+
+def _upscale_video_latent(video_latent, upscale_model, vae_video, target_w: int, target_h: int):
+    _, up_cls = _find_node_class(["MiniMaxH3LatentUpscaleWithModel", "LatentUpscaleModel"])
+    if up_cls is not None and upscale_model is not None:
+        try:
+            res = _call_comfy_node(
+                up_cls,
+                model=upscale_model,
+                upscale_model=upscale_model,
+                latent_upscale_model=upscale_model,
+                samples=video_latent,
+                latent=video_latent,
+                vae=vae_video,
+                width=int(target_w),
+                height=int(target_h),
+            )
+            return res[0]
+        except Exception as e:
+            print(f"{LOG_PREFIX} MiniMaxH3LatentUpscaleWithModel fallback: {e}")
+
+    samples = video_latent["samples"]
+    if samples.ndim == 5:
+        b, c, t, lh, lw = samples.shape
+        scale_h = max(1, int(round(target_h / 16)))
+        scale_w = max(1, int(round(target_w / 16)))
+        if lh > 0 and lw > 0 and (scale_h != lh or scale_w != lw):
+            x = samples.permute(0, 2, 1, 3, 4).reshape(b * t, c, lh, lw)
+            x = F.interpolate(x, size=(scale_h, scale_w), mode="bicubic", align_corners=False)
+            x = x.reshape(b, t, c, scale_h, scale_w).permute(0, 2, 1, 3, 4).contiguous()
+            out = dict(video_latent)
+            out["samples"] = x
+            return out
+    return video_latent
+
+
+def _decode_video_latent(vae_video, video_latent) -> torch.Tensor:
+    decoded = vae_video.decode(video_latent["samples"])
+    if decoded.ndim == 5:
+        decoded = decoded[0]
+    return decoded.detach().cpu().float().clamp(0.0, 1.0)
+
+
+def _decode_audio_latent(vae_audio, audio_latent):
+    if vae_audio is None or audio_latent is None:
+        return None
+    try:
+        _, dec_cls = _find_node_class(["VAEDecodeAudio", "MiniMaxH3AudioVAEDecode", "LTXVAudioVAEDecode"])
+        if dec_cls is not None:
+            res = _call_comfy_node(dec_cls, samples=audio_latent, audio_vae=vae_audio, vae=vae_audio)
+            out = res[0]
+        else:
+            wav = vae_audio.decode(audio_latent["samples"])
+            out = wav if isinstance(wav, dict) else {"waveform": wav.detach().cpu(), "sample_rate": 44100}
+        if isinstance(out, dict) and isinstance(out.get("waveform"), torch.Tensor):
+            w = torch.nan_to_num(out["waveform"].detach().cpu().float(), nan=0.0, posinf=0.0, neginf=0.0).clamp(-1.0, 1.0)
+            return {"waveform": w, "sample_rate": int(out.get("sample_rate", 44100))}
+        return out
+    except Exception as e:
+        print(f"{LOG_PREFIX} Audio decode skipped: {e}")
+        return None
+
+
+class ComfyUIH3Edit:
+    CATEGORY = "ComfyUI-H3-Edit"
+    RETURN_TYPES = ("IMAGE", "AUDIO", "MASK", "IMAGE", "FLOAT")
+    RETURN_NAMES = ("images", "audio", "mask", "edited_segment", "fps")
+    FUNCTION = "execute"
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        loras = ["None"] + folder_paths.get_filename_list("loras")
+        ckpts = ["None"] + folder_paths.get_filename_list("checkpoints")
+        samplers = list(comfy.samplers.KSampler.SAMPLERS)
+        schedulers = list(comfy.samplers.KSampler.SCHEDULERS)
+        default_sampler = "res_multistep" if "res_multistep" in samplers else samplers[0]
+        default_sched = "simple" if "simple" in schedulers else schedulers[0]
+
+        return {
+            "required": {
+                "model": ("MODEL", {"tooltip": "MiniMax-H3 base model."}),
+                "clip": ("CLIP", {"tooltip": "MiniMax-H3 text encoder (CLIP)."}),
+                "vae_video": ("VAE", {"tooltip": "MiniMax-H3 Video VAE."}),
+                "vae_audio": ("VAE", {"tooltip": "MiniMax-H3 Audio VAE."}),
+                "edit_mode": (["addguide_edit", "refvideo_no_lora", "latent_inpaint"], {"default": "addguide_edit", "tooltip": "Editing pipeline mode: AddGuide + Edit LoRA, RefVideo (no LoRA), or Latent Mask Inpaint."}),
+                "vfx_lora_name": (loras, {"default": "None", "tooltip": "Edit LoRA applied internally in addguide_edit mode."}),
+                "vfx_lora_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.05, "tooltip": "Strength of the built-in Edit LoRA."}),
+                "sam3_checkpoint": (ckpts, {"default": "None", "tooltip": "Native SAM 3.1 checkpoint loaded internally via CheckpointLoaderSimple."}),
+                "sam3_prompt": ("STRING", {"default": "", "multiline": False, "tooltip": "Text target for SAM 3.1 segmentation (e.g. person, car, jacket)."}),
+                "sam3_threshold": ("FLOAT", {"default": 0.50, "min": 0.05, "max": 0.99, "step": 0.05, "tooltip": "Detection score threshold for SAM 3.1 (lower = more sensitive, higher = stricter)."}),
+                "mask_apply_mode": (["post_composite", "latent_mask", "both", "off"], {"default": "post_composite", "tooltip": "How SAM 3.1 mask is applied: Post Composite (natural lighting), Latent Mask, Both, or Off."}),
+                "mask_grow": ("INT", {"default": 4, "min": -64, "max": 64, "step": 1, "tooltip": "Expand (+) or shrink (-) SAM 3.1 mask in pixels."}),
+                "mask_blur": ("FLOAT", {"default": 6.0, "min": 0.0, "max": 64.0, "step": 0.5, "tooltip": "Gaussian feather radius for mask edges."}),
+                "mask_invert": ("BOOLEAN", {"default": False, "tooltip": "Invert SAM 3.1 mask (edit outside the target)."}),
+                "draft_scale": (["auto_960", "0.5", "0.67", "0.75", "1.0"], {"default": "auto_960", "tooltip": "Pass 1 draft resolution scale before Pass 2 Latent Upscale."}),
+                "sampler_name": (samplers, {"default": default_sampler, "tooltip": "Sampler algorithm for Pass 1 & Pass 2."}),
+                "scheduler": (schedulers, {"default": default_sched, "tooltip": "Noise scheduler for Pass 1 & Pass 2."}),
+                "steps": ("INT", {"default": 8, "min": 1, "max": 100, "step": 1, "tooltip": "Pass 1 sampling steps."}),
+                "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 30.0, "step": 0.1, "tooltip": "Classifier-Free Guidance scale (1.0 recommended for MiniMax-H3)."}),
+                "denoise": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip": "Pass 1 denoise strength."}),
+                "noise_seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF, "tooltip": "Random seed for sampling."}),
+                "enable_context_windows": ("BOOLEAN", {"default": True, "tooltip": "Enable ComfyUI native Context Windows (STATIC_STANDARD, not CCW)."}),
+                "context_length": ("INT", {"default": 124, "min": 22, "max": 257, "step": 17, "tooltip": "Native H3 context window length in frames (17k+5, default 124)."}),
+                "context_overlap": ("INT", {"default": 39, "min": 5, "max": 128, "step": 17, "tooltip": "Native H3 context window overlap in frames (17k+5, default 39)."}),
+                "context_fuse_method": (["pyramid", "overlap-linear", "flat"], {"default": "pyramid", "tooltip": "Overlap blending method for native Context Windows."}),
+                "context_freenoise": ("BOOLEAN", {"default": True, "tooltip": "Enable FreeNoise temporal consistency for Context Windows."}),
+                "enable_latent_upscale": ("BOOLEAN", {"default": True, "tooltip": "Upscale Pass 1 draft latent back to original video resolution via MiniMaxH3LatentUpscaleWithModel."}),
+                "upscale_steps": ("INT", {"default": 3, "min": 1, "max": 50, "step": 1, "tooltip": "Pass 2 refine steps after Latent Upscale."}),
+                "upscale_denoise": ("FLOAT", {"default": 0.30, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Pass 2 refine denoise strength."}),
+                "enable_deflicker": ("BOOLEAN", {"default": True, "tooltip": "Apply VideoDeflicker (auto-skipped if optical_flow_model is not connected)."}),
+                "deflicker_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "VideoDeflicker blending strength (1.00 recommended)."}),
+                "audio_mode": (["keep_original", "generated_h3", "mute"], {"default": "keep_original", "tooltip": "Output audio source: keep original video audio, use H3 generated audio, or mute."}),
+                "output_scope": (["splice_full_video", "edited_segment_only"], {"default": "splice_full_video", "tooltip": "Splice edited range back into the full original video, or output only the edited segment."}),
+                "snap_17k5": ("BOOLEAN", {"default": True, "tooltip": "Pad trimmed segment to H3's 17k+5 frame grid during generation, then trim back cleanly."}),
+                "prompt": ("STRING", {"default": "", "multiline": False, "tooltip": "Edit instruction prompt (auto-prefixed with 'vfx_edit:' in addguide_edit mode)."}),
+                "edit_state": ("STRING", {"default": "{}", "multiline": False}),
+            },
+            "optional": {
+                "prompt_input": ("STRING", {"forceInput": True, "tooltip": "Optional external prompt override."}),
+                "ref_image": ("IMAGE", {"tooltip": "Optional reference image (e.g. edited first frame for FFP LoRA)."}),
+                "latent_upscale_model": ("LATENT_UPSCALE_MODEL", {"tooltip": "Optional MiniMax-H3 latent upscale model for Pass 2."}),
+                "optical_flow_model": ("*", {"tooltip": "Optional optical flow model for VideoDeflicker."}),
+            },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+            },
+        }
+
+    def execute(
+        self,
+        model,
+        clip,
+        vae_video,
+        vae_audio,
+        edit_mode,
+        vfx_lora_name,
+        vfx_lora_strength,
+        sam3_checkpoint,
+        sam3_prompt,
+        sam3_threshold,
+        mask_apply_mode,
+        mask_grow,
+        mask_blur,
+        mask_invert,
+        draft_scale,
+        sampler_name,
+        scheduler,
+        steps,
+        cfg,
+        denoise,
+        noise_seed,
+        enable_context_windows,
+        context_length,
+        context_overlap,
+        context_fuse_method,
+        context_freenoise,
+        enable_latent_upscale,
+        upscale_steps,
+        upscale_denoise,
+        enable_deflicker,
+        deflicker_strength,
+        audio_mode,
+        output_scope,
+        snap_17k5,
+        prompt,
+        edit_state="{}",
+        prompt_input=None,
+        ref_image=None,
+        latent_upscale_model=None,
+        optical_flow_model=None,
+        unique_id=None,
+    ):
+        _send_progress(unique_id, "Loading video...", 0.05)
+
+        try:
+            st = json.loads(edit_state) if isinstance(edit_state, str) and edit_state.strip() else {}
+        except Exception:
+            st = {}
+
+        video_name = str(st.get("videoName", "") or "").strip()
+        video_path = _resolve_video_path(video_name)
+        if not video_path:
+            raise ValueError("No video loaded in ComfyUI-H3-Edit. Please drop or select a video in the node UI.")
+
+        full_frames, fps, orig_w, orig_h = _read_video_frames(video_path)
+        total_frames = full_frames.shape[0]
+        full_audio = _extract_audio(video_path) if audio_mode != "mute" else None
+
+        trim_start = max(0.0, min(0.99, float(st.get("trimStart", 0.0))))
+        trim_end = max(trim_start + 0.01, min(1.0, float(st.get("trimEnd", 1.0))))
+
+        start_idx = max(0, min(total_frames - 1, int(round(trim_start * (total_frames - 1)))))
+        end_idx = max(start_idx + 1, min(total_frames, int(round(trim_end * total_frames))))
+
+        seg_orig = full_frames[start_idx:end_idx]
+        seg_len = seg_orig.shape[0]
+
+        gen_frames_input = seg_orig
+        if snap_17k5:
+            target_gen_len = _snap_h3_frames(seg_len)
+            if target_gen_len > seg_len:
+                pad = seg_orig[-1:].repeat(target_gen_len - seg_len, 1, 1, 1)
+                gen_frames_input = torch.cat([seg_orig, pad], dim=0)
+        else:
+            target_gen_len = seg_len
+
+        # 1. SAM 3.1 Mask
+        _send_progress(unique_id, "Preparing SAM 3.1 mask...", 0.14)
+        if mask_apply_mode != "off":
+            track_id = str(st.get("trackId", "") or "")
+            cached = _TRACK_CACHE.get(track_id) if track_id else None
+            if (
+                cached is not None
+                and cached.get("video_path") == video_path
+                and cached.get("start_idx") == start_idx
+                and cached.get("end_idx") == end_idx
+                and cached.get("prompt") == (sam3_prompt or "").strip()
+                and abs(float(cached.get("threshold", 0.50)) - float(sam3_threshold)) < 1e-4
+            ):
+                raw_mask_seg = torch.from_numpy(np.stack(cached["masks_u8"], axis=0).astype(np.float32) / 255.0)
+            elif (sam3_prompt or "").strip():
+                raw_mask_seg = _run_native_sam3_track(
+                    seg_orig,
+                    sam3_prompt=sam3_prompt,
+                    sam3_checkpoint=sam3_checkpoint,
+                    sam3_threshold=float(sam3_threshold),
+                )
+            else:
+                raw_mask_seg = torch.ones((seg_len, orig_h, orig_w), dtype=torch.float32)
+
+            proc_mask_seg = _postprocess_mask_tensor(
+                raw_mask_seg,
+                grow=int(mask_grow),
+                blur=float(mask_blur),
+                invert=bool(mask_invert),
+            )
+        else:
+            proc_mask_seg = torch.ones((seg_len, orig_h, orig_w), dtype=torch.float32)
+
+        proc_mask_gen = proc_mask_seg
+        if target_gen_len > seg_len:
+            mpad = proc_mask_seg[-1:].repeat(target_gen_len - seg_len, 1, 1)
+            proc_mask_gen = torch.cat([proc_mask_seg, mpad], dim=0)
+
+        # 2. Built-in vfx_edit LoRA
+        _send_progress(unique_id, "Applying LoRA & conditioning...", 0.22)
+        work_model = model
+        work_clip = clip
+        if vfx_lora_name and vfx_lora_name != "None" and abs(float(vfx_lora_strength)) > 1e-4:
+            lora_path = folder_paths.get_full_path("loras", vfx_lora_name)
+            if lora_path and os.path.isfile(lora_path):
+                lora = comfy.utils.load_torch_file(lora_path, safe_load=True)
+                work_model, work_clip = comfy.sd.load_lora_for_models(
+                    work_model, work_clip, lora, float(vfx_lora_strength), float(vfx_lora_strength)
+                )
+
+        final_prompt = (prompt_input if prompt_input is not None and str(prompt_input).strip() else prompt) or ""
+        final_prompt = final_prompt.strip()
+        if edit_mode in ("addguide_edit", "addguide_vfx_edit"):
+            if final_prompt and not final_prompt.lower().startswith("vfx_edit:"):
+                final_prompt = f"vfx_edit: {final_prompt}"
+            elif not final_prompt:
+                final_prompt = "vfx_edit:"
+
+        positive_base = _encode_prompt(work_clip, final_prompt)
+        negative_base = _encode_prompt(work_clip, "")
+
+        # 3. Draft & Target Resolution
+        target_up_w = _snap_dim(orig_w, 32)
+        target_up_h = _snap_dim(orig_h, 32)
+
+        if draft_scale == "auto_960":
+            long_side = max(orig_w, orig_h)
+            scale_factor = min(1.0, 960.0 / float(long_side)) if long_side > 960 else 1.0
+        else:
+            scale_factor = float(draft_scale)
+
+        draft_w = _snap_dim(int(round(orig_w * scale_factor)), 32)
+        draft_h = _snap_dim(int(round(orig_h * scale_factor)), 32)
+
+        draft_video = _resize_images(gen_frames_input, draft_w, draft_h)
+        draft_mask = _resize_masks(proc_mask_gen, draft_w, draft_h) if mask_apply_mode != "off" else None
+
+        pos_p1, neg_p1, latent_p1 = _build_h3_conditioning_and_latent(
+            edit_mode=edit_mode,
+            clip=work_clip,
+            prompt_text=final_prompt,
+            positive_base=positive_base,
+            negative_base=negative_base,
+            vae_video=vae_video,
+            vae_audio=vae_audio,
+            draft_video=draft_video,
+            fps=fps,
+            ref_image=ref_image,
+            sam_mask_draft=draft_mask,
+            mask_apply_mode=mask_apply_mode,
+        )
+
+        # 4. Native Context Windows
+        work_model_cw = _apply_native_context_windows(
+            work_model,
+            enabled=bool(enable_context_windows),
+            context_length=int(context_length),
+            context_overlap=int(context_overlap),
+            fuse_method=context_fuse_method,
+            freenoise=bool(context_freenoise),
+        )
+
+        # 5. Pass 1 Sampling (Draft)
+        _send_progress(unique_id, f"Sampling Pass 1 ({draft_w}x{draft_h})...", 0.42)
+        sampled_p1 = _sample_latent(
+            work_model_cw,
+            seed=int(noise_seed),
+            steps=int(steps),
+            cfg=float(cfg),
+            sampler_name=sampler_name,
+            scheduler=scheduler,
+            positive=pos_p1,
+            negative=neg_p1,
+            latent=latent_p1,
+            denoise=float(denoise),
+        )
+
+        video_latent, audio_latent = _separate_av_latent(sampled_p1)
+
+        # 6. Pass 2 Latent Upscale
+        need_upscale = bool(enable_latent_upscale) and (target_up_w > draft_w or target_up_h > draft_h)
+        if need_upscale and latent_upscale_model is not None:
+            _send_progress(unique_id, f"Latent Upscale Pass 2 ({target_up_w}x{target_up_h})...", 0.68)
+            up_video_latent = _upscale_video_latent(
+                video_latent,
+                upscale_model=latent_upscale_model,
+                vae_video=vae_video,
+                target_w=target_up_w,
+                target_h=target_up_h,
+            )
+            p2_latent_in = _concat_av_latent(up_video_latent, audio_latent) if audio_latent is not None else up_video_latent
+            sampled_p2 = _sample_latent(
+                work_model_cw,
+                seed=int(noise_seed) + 1,
+                steps=int(upscale_steps),
+                cfg=float(cfg),
+                sampler_name=sampler_name,
+                scheduler=scheduler,
+                positive=positive_base,
+                negative=negative_base,
+                latent=p2_latent_in,
+                denoise=float(upscale_denoise),
+            )
+            # Keep clean Pass 1 audio_latent (Pass 2 audio can degrade/produce NaN)
+            video_latent, _ = _separate_av_latent(sampled_p2)
+
+        # 7. Decode & Restore Exact Original Size
+        _send_progress(unique_id, "VAE decoding...", 0.82)
+        edited_gen = _decode_video_latent(vae_video, video_latent)
+        edited_seg = edited_gen[:seg_len]
+        if edited_seg.shape[1] != orig_h or edited_seg.shape[2] != orig_w:
+            edited_seg = _resize_images(edited_seg, orig_w, orig_h)
+
+        # 8. Deflicker
+        if enable_deflicker and optical_flow_model is not None:
+            _send_progress(unique_id, "Deflickering...", 0.90)
+            edited_seg = _run_deflicker(edited_seg, optical_flow_model, float(deflicker_strength))
+
+        # 9. Mask Post Composite
+        if mask_apply_mode in ("post_composite", "both"):
+            m4 = proc_mask_seg.unsqueeze(-1).to(edited_seg.device, dtype=edited_seg.dtype)
+            edited_seg = (edited_seg * m4 + seg_orig * (1.0 - m4)).clamp(0.0, 1.0)
+
+        # 10. Splice Back
+        _send_progress(unique_id, "Compositing & splicing...", 0.95)
+        if output_scope == "splice_full_video":
+            parts = []
+            if start_idx > 0:
+                parts.append(full_frames[:start_idx])
+            parts.append(edited_seg)
+            if end_idx < total_frames:
+                parts.append(full_frames[end_idx:])
+            final_images = torch.cat(parts, dim=0)
+
+            full_mask = torch.zeros((total_frames, orig_h, orig_w), dtype=torch.float32)
+            full_mask[start_idx:end_idx] = proc_mask_seg
+            final_mask = full_mask
+        else:
+            final_images = edited_seg
+            final_mask = proc_mask_seg
+
+        # 11. Audio
+        final_audio = None
+        if audio_mode == "keep_original":
+            final_audio = full_audio if output_scope == "splice_full_video" else _slice_audio(full_audio, start_idx / fps, end_idx / fps)
+        elif audio_mode == "generated_h3":
+            final_audio = _decode_audio_latent(vae_audio, audio_latent)
+            if final_audio is None:
+                final_audio = full_audio if output_scope == "splice_full_video" else _slice_audio(full_audio, start_idx / fps, end_idx / fps)
+
+        _send_progress(unique_id, "Completed", 1.0)
+        return (final_images, final_audio, final_mask, edited_seg, float(fps))
+
+
+if PromptServer is not None and web is not None:
+    routes = PromptServer.instance.routes
+
+    @routes.post("/h3_edit/sam3_preview")
+    async def h3_edit_sam3_preview(request):
+        try:
+            body = await request.json()
+            video_name = str(body.get("video_name", "") or "")
+            time_sec = float(body.get("time_sec", 0.0) or 0.0)
+            sam3_ckpt = str(body.get("sam3_checkpoint", "None") or "None")
+            sam3_prompt = str(body.get("sam3_prompt", "") or "").strip()
+            sam3_threshold = float(body.get("sam3_threshold", 0.50) or 0.50)
+
+            video_path = _resolve_video_path(video_name)
+            if not video_path:
+                return web.json_response({"ok": False, "error": f"Video not found: {video_name}"}, status=400)
+            if not sam3_prompt:
+                return web.json_response({"ok": False, "error": "SAM 3.1 prompt is empty."}, status=400)
+
+            rgb_u8, frame_idx, fps = _read_single_frame_at_time(video_path, time_sec)
+            frame_t = torch.from_numpy(rgb_u8.astype(np.float32) / 255.0).unsqueeze(0)
+            mask_t = _run_native_sam3_track(
+                frame_t,
+                sam3_prompt=sam3_prompt,
+                sam3_checkpoint=sam3_ckpt,
+                sam3_threshold=sam3_threshold,
+            )
+            mask_u8 = (mask_t[0].numpy() * 255.0).clip(0, 255).astype(np.uint8)
+            return web.json_response({
+                "ok": True,
+                "frame_idx": frame_idx,
+                "fps": fps,
+                "width": int(mask_u8.shape[1]),
+                "height": int(mask_u8.shape[0]),
+                "mask_png": _mask_to_png_b64(mask_u8),
+            })
+        except Exception as e:
+            traceback.print_exc()
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+    @routes.post("/h3_edit/sam3_track")
+    async def h3_edit_sam3_track(request):
+        try:
+            body = await request.json()
+            video_name = str(body.get("video_name", "") or "")
+            trim_start = float(body.get("trim_start", 0.0) or 0.0)
+            trim_end = float(body.get("trim_end", 1.0) or 1.0)
+            sam3_ckpt = str(body.get("sam3_checkpoint", "None") or "None")
+            sam3_prompt = str(body.get("sam3_prompt", "") or "").strip()
+            sam3_threshold = float(body.get("sam3_threshold", 0.50) or 0.50)
+
+            video_path = _resolve_video_path(video_name)
+            if not video_path:
+                return web.json_response({"ok": False, "error": f"Video not found: {video_name}"}, status=400)
+            if not sam3_prompt:
+                return web.json_response({"ok": False, "error": "SAM 3.1 prompt is empty."}, status=400)
+
+            full_frames, fps, orig_w, orig_h = _read_video_frames(video_path)
+            total = full_frames.shape[0]
+            start_idx = max(0, min(total - 1, int(round(max(0.0, min(0.99, trim_start)) * (total - 1)))))
+            end_idx = max(start_idx + 1, min(total, int(round(max(trim_start + 0.01, min(1.0, trim_end)) * total))))
+            seg = full_frames[start_idx:end_idx]
+
+            masks_t = _run_native_sam3_track(
+                seg,
+                sam3_prompt=sam3_prompt,
+                sam3_checkpoint=sam3_ckpt,
+                sam3_threshold=sam3_threshold,
+            )
+            masks_u8 = [(masks_t[i].numpy() * 255.0).clip(0, 255).astype(np.uint8) for i in range(masks_t.shape[0])]
+            track_id = uuid.uuid4().hex[:12]
+
+            if len(_TRACK_CACHE) >= 4:
+                _TRACK_CACHE.pop(next(iter(_TRACK_CACHE)), None)
+
+            _TRACK_CACHE[track_id] = {
+                "video_path": video_path,
+                "start_idx": start_idx,
+                "end_idx": end_idx,
+                "total_frames": total,
+                "fps": fps,
+                "prompt": sam3_prompt,
+                "threshold": sam3_threshold,
+                "masks_u8": masks_u8,
+            }
+
+            preview_w = min(orig_w, 480)
+            preview_h = max(16, int(round(orig_h * (preview_w / float(orig_w)))))
+            preview_pngs = []
+            for m in masks_u8:
+                pil = Image.fromarray(m, mode="L").resize((preview_w, preview_h), Image.Resampling.BILINEAR)
+                buf = io.BytesIO()
+                pil.save(buf, format="PNG", optimize=True)
+                preview_pngs.append("data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii"))
+
+            return web.json_response({
+                "ok": True,
+                "track_id": track_id,
+                "start_idx": start_idx,
+                "end_idx": end_idx,
+                "total_frames": total,
+                "fps": fps,
+                "count": len(masks_u8),
+                "preview_masks": preview_pngs,
+            })
+        except Exception as e:
+            traceback.print_exc()
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
+
+
+NODE_CLASS_MAPPINGS = {
+    "ComfyUIH3Edit": ComfyUIH3Edit,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "ComfyUIH3Edit": "ComfyUI-H3-Edit",
+}

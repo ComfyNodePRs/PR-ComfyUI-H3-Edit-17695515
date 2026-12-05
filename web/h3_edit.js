@@ -1,0 +1,2458 @@
+import { app } from "../../scripts/app.js";
+import { api } from "../../scripts/api.js";
+
+const EXT_NAME = "ComfyUI.H3Edit";
+const TARGET_NODE = "ComfyUIH3Edit";
+const PROP_KEY = "h3EditState";
+const STYLE_ID = "h3ed-smart-ui-style-v13";
+
+const HIDDEN_WIDGET_NAMES = [
+    "edit_mode",
+    "vfx_lora_name",
+    "vfx_lora_strength",
+    "sam3_checkpoint",
+    "sam3_prompt",
+    "sam3_threshold",
+    "mask_apply_mode",
+    "mask_grow",
+    "mask_blur",
+    "mask_invert",
+    "draft_scale",
+    "sampler_name",
+    "scheduler",
+    "steps",
+    "cfg",
+    "denoise",
+    "noise_seed",
+    "control_after_generate",
+    "enable_context_windows",
+    "context_length",
+    "context_overlap",
+    "context_fuse_method",
+    "context_freenoise",
+    "enable_latent_upscale",
+    "upscale_steps",
+    "upscale_denoise",
+    "enable_deflicker",
+    "deflicker_strength",
+    "audio_mode",
+    "output_scope",
+    "snap_17k5",
+    "prompt",
+    "edit_state",
+];
+
+function isVueNodesMode() {
+    return Boolean(window.LiteGraph?.vueNodesMode);
+}
+
+function isLiveGraphNode(node) {
+    if (!node || !node.graph || node.id == null) return false;
+    try {
+        return node.graph.getNodeById?.(node.id) === node;
+    } catch {
+        return false;
+    }
+}
+
+function isInputConnected(node, inputName) {
+    if (!node || !Array.isArray(node.inputs)) return false;
+    const slot = node.inputs.find((inp) => inp && inp.name === inputName);
+    return Boolean(slot && slot.link != null);
+}
+
+function cleanseAuxNullProps(node) {
+    if (!node?.properties) return;
+    for (const k of ["aux_id", "cnr_id", "ver"]) {
+        if (node.properties[k] === null) delete node.properties[k];
+    }
+}
+
+function injectStylesOnce() {
+    if (document.getElementById(STYLE_ID)) return;
+    const st = document.createElement("style");
+    st.id = STYLE_ID;
+    st.textContent = `
+        /* =====================================================================
+           Nodes 2.0 (Frontend 1.61+) ONLY:
+           Exact core_ui.js :has() flex/grid stretch rules so .h3ed-root anchors
+           flush to the top of .lg-node-widgets and stretches cleanly on resize.
+           ===================================================================== */
+        :has(> .lg-node-widgets > .lg-node-widget .h3ed-root) {
+            min-height: 0px !important;
+        }
+        .lg-node-widgets:has(.h3ed-root) {
+            flex: 1 1 0% !important;
+            min-height: 0px !important;
+            width: 100% !important;
+            display: flex !important;
+            flex-direction: column !important;
+            justify-content: flex-start !important;
+            gap: 0px !important;
+            row-gap: 0px !important;
+            margin-top: 0px !important;
+            padding-top: 0px !important;
+        }
+        /* Hide every hidden native widget row (including multiline prompt wrapper) inside this node's .lg-node-widgets */
+        .lg-node-widgets:has(.h3ed-root) > :not(:has(.h3ed-root)) {
+            display: none !important;
+            height: 0px !important;
+            min-height: 0px !important;
+            flex: 0 0 0px !important;
+            margin: 0px !important;
+            padding: 0px !important;
+        }
+        .lg-node-widget:has(.h3ed-root) {
+            flex: 1 1 0% !important;
+            height: auto !important;
+            min-height: 0px !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            align-self: stretch !important;
+            align-items: stretch !important;
+            grid-template-rows: minmax(0px, 1fr) !important;
+            overflow: hidden !important;
+            margin-top: 0px !important;
+            margin-bottom: 0px !important;
+        }
+        .lg-node-widget:has(.h3ed-root) > :has(.h3ed-root) {
+            align-self: stretch !important;
+            height: 100% !important;
+            min-height: 0px !important;
+            width: 100% !important;
+            grid-template-rows: minmax(0px, 1fr) !important;
+        }
+        .lg-node-widget:has(.h3ed-root) > :has(.h3ed-root) > :has(.h3ed-root) {
+            height: 100% !important;
+            min-height: 0px !important;
+            width: 100% !important;
+            min-width: 0px !important;
+            align-self: stretch !important;
+        }
+        .lg-node-widget .h3ed-root {
+            height: 100% !important;
+            max-height: 100% !important;
+            min-height: 0px !important;
+            width: 100% !important;
+            box-sizing: border-box !important;
+        }
+
+        .h3ed-root {
+            box-sizing: border-box;
+            width: 100%;
+            height: 100%;
+            min-width: 0;
+            min-height: 0;
+            flex: 1 1 auto;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            padding: 7px;
+            background: #12161e;
+            color: #dce4f2;
+            border: 1px solid #263042;
+            border-radius: 6px;
+            font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+            font-size: 11px;
+            user-select: none;
+            overflow: hidden;
+        }
+        .h3ed-topbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            padding: 4px 7px;
+            background: #1a212e;
+            border: 1px solid #2a3548;
+            border-radius: 5px;
+            flex-shrink: 0;
+            min-width: 0;
+        }
+        .h3ed-main {
+            flex: 1 1 auto;
+            min-height: 0;
+            min-width: 0;
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) clamp(235px, 34%, 290px);
+            gap: 7px;
+            overflow: hidden;
+        }
+        .h3ed-left {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            min-width: 0;
+            min-height: 0;
+        }
+        .h3ed-right {
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+            min-height: 0;
+            background: #171d29;
+            border: 1px solid #263144;
+            border-radius: 5px;
+            overflow: hidden;
+        }
+        /* Folder tabs */
+        .h3ed-tabstrip {
+            display: flex;
+            align-items: flex-end;
+            gap: 2px;
+            padding: 4px 5px 0 5px;
+            background: #111620;
+            border-bottom: 1px solid #2a364b;
+            flex-shrink: 0;
+        }
+        .h3ed-tab {
+            flex: 1 1 0;
+            padding: 5px 4px 4px 4px;
+            background: #141a25;
+            color: #7e92ae;
+            border: 1px solid transparent;
+            border-bottom: none;
+            border-radius: 5px 5px 0 0;
+            font-size: 10px;
+            font-weight: 600;
+            cursor: pointer;
+            text-align: center;
+            position: relative;
+            top: 1px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            transition: color 0.12s, background 0.12s;
+        }
+        .h3ed-tab:hover {
+            color: #cbd5e1;
+            background: #1a2230;
+        }
+        .h3ed-tab.active {
+            background: #171d29;
+            color: #e0f2fe;
+            border-color: #2a364b;
+            border-top: 2px solid #38bdf8;
+            padding-top: 4px;
+            z-index: 2;
+        }
+        .h3ed-pane {
+            flex: 1 1 auto;
+            min-height: 0;
+            overflow-y: auto;
+            display: none;
+            flex-direction: column;
+            gap: 5px;
+            padding: 7px 7px 6px 7px;
+        }
+        .h3ed-pane.active { display: flex; }
+        .h3ed-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            min-height: 23px;
+            min-width: 0;
+        }
+        .h3ed-row.dimmed { opacity: 0.45; }
+        .h3ed-lbl {
+            color: #9fb2cc;
+            font-size: 10px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            flex: 0 1 auto;
+        }
+        .h3ed-div {
+            height: 1px;
+            background: #253042;
+            margin: 2px 0;
+            flex-shrink: 0;
+        }
+        .h3ed-sec-title {
+            font-size: 9.5px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: #6482a8;
+            margin-top: 1px;
+        }
+        .h3ed-select {
+            width: 140px;
+            max-width: 58%;
+            height: 22px;
+            background: #0d1118;
+            color: #e2e8f0;
+            border: 1px solid #2c384e;
+            border-radius: 4px;
+            padding: 0 5px;
+            font-size: 10px;
+            outline: none;
+        }
+        .h3ed-select:focus { border-color: #38bdf8; }
+        .h3ed-num-box {
+            display: flex;
+            align-items: stretch;
+            width: 108px;
+            height: 22px;
+            background: #0d1118;
+            border: 1px solid #2c384e;
+            border-radius: 4px;
+            overflow: hidden;
+            flex-shrink: 0;
+        }
+        .h3ed-num-box:focus-within { border-color: #38bdf8; }
+        .h3ed-num-inp {
+            flex: 1 1 auto;
+            min-width: 0;
+            width: 100%;
+            background: transparent;
+            color: #f1f5f9;
+            border: none;
+            padding: 0 5px;
+            font-size: 10.5px;
+            text-align: right;
+            outline: none;
+            cursor: ew-resize;
+        }
+        .h3ed-num-inp:focus { cursor: text; }
+        .h3ed-num-arrows {
+            display: flex;
+            flex-direction: column;
+            width: 16px;
+            border-left: 1px solid #253042;
+            background: #161d29;
+        }
+        .h3ed-num-arrow {
+            flex: 1;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 7px;
+            color: #94a3b8;
+            cursor: pointer;
+            line-height: 1;
+        }
+        .h3ed-num-arrow:hover { background: #263349; color: #fff; }
+        .h3ed-btn {
+            padding: 2px 7px;
+            background: #202a3b;
+            color: #d6e2f5;
+            border: 1px solid #32415c;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 10px;
+            white-space: nowrap;
+        }
+        .h3ed-btn:hover { background: #2b3950; }
+        .h3ed-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .h3ed-io-btn {
+            padding: 3px 7px;
+            background: #1d283b;
+            color: #7dd3fc;
+            border: 1px solid #38bdf8;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 10px;
+            font-weight: 700;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .h3ed-io-btn:hover { background: #263852; color: #fff; }
+        .h3ed-chk {
+            width: 14px;
+            height: 14px;
+            accent-color: #38bdf8;
+            cursor: pointer;
+            margin: 0;
+        }
+        .h3ed-prompt-ta {
+            width: 100%;
+            box-sizing: border-box;
+            min-height: 48px;
+            height: 56px;
+            resize: vertical;
+            background: #0d1118;
+            color: #e2e8f0;
+            border: 1px solid #2c384e;
+            border-radius: 4px;
+            padding: 5px 6px;
+            font-family: inherit;
+            font-size: 11px;
+            line-height: 1.35;
+            outline: none;
+            user-select: text;
+        }
+        .h3ed-prompt-ta:focus { border-color: #38bdf8; }
+        .h3ed-prompt-ta.linked {
+            opacity: 0.45;
+            background: #0a0d12;
+            color: #64748b;
+            border-style: dashed;
+            border-color: #334155;
+            cursor: not-allowed;
+        }
+        .h3ed-prompt-badge-linked {
+            color: #4ade80 !important;
+            font-weight: 600;
+        }
+        .h3ed-seed-wrap {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+        }
+        .h3ed-seed-inp {
+            width: 82px;
+            height: 22px;
+            background: #0d1118;
+            color: #f1f5f9;
+            border: 1px solid #2c384e;
+            border-radius: 4px;
+            padding: 0 5px;
+            font-size: 10.5px;
+            font-variant-numeric: tabular-nums;
+            text-align: right;
+            outline: none;
+            user-select: text;
+        }
+        .h3ed-seed-inp:focus { border-color: #38bdf8; }
+        .h3ed-seed-btn {
+            width: 24px;
+            height: 22px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            background: #202a3b;
+            color: #94a3b8;
+            border: 1px solid #32415c;
+            border-radius: 4px;
+            cursor: pointer;
+            padding: 0;
+        }
+        .h3ed-seed-btn:hover { background: #2b3950; color: #e2e8f0; }
+        .h3ed-seed-btn.rand {
+            background: #173452;
+            color: #38bdf8;
+            border-color: #38bdf8;
+        }
+    `;
+    document.head.appendChild(st);
+}
+
+function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+}
+
+function rollSeed32() {
+    return Math.floor(100000000 + Math.random() * 2047483647);
+}
+
+function defaultState() {
+    return {
+        videoName: "",
+        videoDuration: 0,
+        videoWidth: 0,
+        videoHeight: 0,
+        fps: 24,
+        trimStart: 0.0,
+        trimEnd: 1.0,
+        filmstripOn: true,
+        filmstripZoom: 1.0,
+        overlayOpacity: 0.55,
+        overlayVisible: true,
+        trackId: "",
+        trackStartIdx: 0,
+        trackEndIdx: 0,
+        trackTotalFrames: 0,
+        trackFps: 24,
+        activeTab: "edit",
+        seedMode: "randomize",
+        slotsCollapsed: false,
+        volume: 1.0,
+        muted: false,
+    };
+}
+
+function normalizeState(raw) {
+    const def = defaultState();
+    if (!raw || typeof raw !== "object") return def;
+    const s = clamp(Number(raw.trimStart ?? 0), 0, 0.99);
+    const e = clamp(Number(raw.trimEnd ?? 1), s + 0.01, 1);
+    return {
+        ...def,
+        ...raw,
+        trimStart: s,
+        trimEnd: e,
+        filmstripOn: raw.filmstripOn !== false,
+        filmstripZoom: clamp(Number(raw.filmstripZoom ?? 1.0) || 1.0, 0.5, 4.0),
+        overlayOpacity: clamp(Number(raw.overlayOpacity ?? 0.55), 0.0, 1.0),
+        overlayVisible: raw.overlayVisible !== false,
+        activeTab: ["edit", "sampler", "output"].includes(raw.activeTab) ? raw.activeTab : "edit",
+        seedMode: raw.seedMode === "fixed" ? "fixed" : "randomize",
+        slotsCollapsed: Boolean(raw.slotsCollapsed),
+        volume: clamp(Number(raw.volume ?? 1.0), 0.0, 1.0),
+        muted: Boolean(raw.muted),
+    };
+}
+
+function buildViewUrl(filename) {
+    if (!filename) return "";
+    const params = new URLSearchParams({ filename, type: "input" });
+    return api.apiURL(`/view?${params.toString()}`);
+}
+
+async function uploadVideoFile(file) {
+    const fd = new FormData();
+    fd.append("image", file, file.name);
+    fd.append("type", "input");
+    fd.append("overwrite", "true");
+    const resp = await api.fetchApi("/upload/image", { method: "POST", body: fd });
+    if (!resp.ok) throw new Error(`Upload failed (${resp.status})`);
+    const data = await resp.json();
+    return data.subfolder ? `${data.subfolder}/${data.name}` : data.name;
+}
+
+function hideWidgetSafe(node, name) {
+    const w = node?.widgets?.find((x) => x.name === name);
+    if (!w) return null;
+    w.hidden = true;
+    w.options = w.options || {};
+    w.options.hidden = true;
+    w.computeSize = () => [0, -4];
+    w.computeLayoutSize = () => ({ minHeight: 0, maxHeight: 0, minWidth: 0, maxWidth: 0 });
+    w.draw = () => {};
+    if (w.inputEl) w.inputEl.style.display = "none";
+    if (w.element) w.element.style.display = "none";
+    return w;
+}
+
+const SLOT_PATTERN = /^(model|clip|vae_video|vae_audio|prompt_input|ref_image|latent_upscale_model|optical_flow_model|images|audio|mask|edited_segment|fps)$/i;
+
+function isSizePair(val) {
+    return val != null && typeof val.length === "number" && val.length >= 2;
+}
+
+const _ioRegistry = new Map();
+let _sharedIoObserver = null;
+let _sharedIoTimer = null;
+let _copyGuardInstalled = false;
+
+function _findNodeCard(node, rootEl) {
+    if (!isLiveGraphNode(node)) return null;
+    if (rootEl && !rootEl.isConnected) return null;
+
+    if (rootEl && typeof rootEl.closest === "function") {
+        const viaLgNode = rootEl.closest(".lg-node, .comfy-node");
+        if (viaLgNode) return viaLgNode;
+    }
+    if (node?.id != null && typeof document !== "undefined") {
+        const matches = document.querySelectorAll(
+            `.lg-node[data-node-id="${node.id}"], .lg-node[data-id="${node.id}"], .comfy-node[data-node-id="${node.id}"], [data-node-id="${node.id}"]`
+        );
+        for (const el of matches) {
+            if (el.querySelector?.('[data-slot-key], [data-slot-name], .lg-slot, .comfy-slot, [class*="slot"]')) {
+                return el;
+            }
+        }
+        if (matches.length > 0) return matches[0];
+    }
+    return null;
+}
+
+function _restoreSlotEl(el) {
+    if (!el || !el.style) return;
+    el.style.maxHeight = "";
+    el.style.minHeight = "";
+    el.style.height = "";
+    el.style.flex = "";
+    el.style.gap = "";
+    el.style.rowGap = "";
+    el.style.overflow = "";
+    el.style.paddingTop = "";
+    el.style.paddingBottom = "";
+    el.style.marginTop = "";
+    el.style.marginBottom = "";
+    el.style.borderTopWidth = "";
+    el.style.borderBottomWidth = "";
+    el.style.opacity = "";
+    el.style.pointerEvents = "";
+    if (el.dataset) delete el.dataset.h3edIoCollapsed;
+}
+
+function _collapseSlotEl(el) {
+    if (!el || !el.style) return;
+    el.style.maxHeight = "0px";
+    el.style.minHeight = "0px";
+    el.style.height = "0px";
+    el.style.flex = "0 0 0px";
+    el.style.gap = "0px";
+    el.style.rowGap = "0px";
+    el.style.overflow = "hidden";
+    el.style.paddingTop = "0px";
+    el.style.paddingBottom = "0px";
+    el.style.marginTop = "0px";
+    el.style.marginBottom = "0px";
+    el.style.borderTopWidth = "0px";
+    el.style.borderBottomWidth = "0px";
+    el.style.opacity = "0";
+    el.style.pointerEvents = "none";
+    if (el.dataset) el.dataset.h3edIoCollapsed = "1";
+}
+
+function _isHeaderEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const cls = String(el.className || "").toLowerCase();
+    return cls.includes("header") || cls.includes("title");
+}
+
+function _isForbiddenCollapseContainer(el, rootEl, card) {
+    if (!el || el.nodeType !== 1 || el === card) return true;
+    if (rootEl && (el === rootEl || el.contains(rootEl) || rootEl.contains(el))) return true;
+    if (_isHeaderEl(el)) return true;
+
+    const testId = String(el.getAttribute?.("data-testid") || "").toLowerCase();
+    if (testId && !/(slot|input|output|io)/.test(testId)) return true;
+
+    const cls = String(el.className || "").toLowerCase();
+    if (
+        cls.includes("widget") ||
+        cls.includes("node-body") ||
+        cls.includes("node-content") ||
+        cls.includes("inner-wrapper")
+    ) {
+        return true;
+    }
+
+    if (
+        el.querySelector?.(
+            '[class*="widget"], [data-widget-name], .dom-widget, canvas, video, audio, input, select, textarea'
+        )
+    ) {
+        return true;
+    }
+
+    for (const ch of el.children || []) {
+        if (_isHeaderEl(ch)) return true;
+    }
+    return false;
+}
+
+function _applyDomCollapse(node, rootEl, collapsed) {
+    if (typeof document === "undefined" || !isLiveGraphNode(node) || !isVueNodesMode()) return;
+
+    const card = _findNodeCard(node, rootEl);
+    if (!card) return;
+
+    if (!collapsed) {
+        const prev = card.querySelectorAll('[data-h3ed-io-collapsed="1"]');
+        for (const el of prev) _restoreSlotEl(el);
+        return;
+    }
+
+    const prev = card.querySelectorAll('[data-h3ed-io-collapsed="1"]');
+    for (const el of prev) {
+        if (_isForbiddenCollapseContainer(el, rootEl, card)) {
+            _restoreSlotEl(el);
+        }
+    }
+
+    const candidates = new Set();
+    const explicitSlots = card.querySelectorAll(
+        '[data-slot-key], [data-slot-name], .lg-slot, .comfy-slot, .slot-row, [class*="node-slot"], [class*="lg-slot"]'
+    );
+    for (const el of explicitSlots) {
+        if (_isForbiddenCollapseContainer(el, rootEl, card)) continue;
+        candidates.add(el);
+    }
+
+    if (candidates.size === 0) {
+        const leaves = card.querySelectorAll("div, span, li, label");
+        for (const el of leaves) {
+            if (rootEl && (el === rootEl || rootEl.contains(el) || el.contains(rootEl))) continue;
+            if (el.children.length > 2) continue;
+            const t = (el.textContent || "").trim();
+            if (t && SLOT_PATTERN.test(t)) {
+                const row = el.closest('[class*="slot"], [class*="row"]') || el.parentElement;
+                if (row && !_isForbiddenCollapseContainer(row, rootEl, card)) {
+                    candidates.add(row);
+                }
+            }
+        }
+    }
+
+    if (candidates.size === 0) return;
+
+    const containers = new Set();
+    for (const sc of candidates) {
+        let cur = sc;
+        while (cur.parentElement && cur.parentElement !== card) {
+            const parent = cur.parentElement;
+            if (_isForbiddenCollapseContainer(parent, rootEl, card)) break;
+            cur = parent;
+        }
+        containers.add(cur);
+    }
+
+    for (const c of containers) _collapseSlotEl(c);
+
+    // If multiple collapsed slot rows sit inside a shared flex/grid parent that wasn't itself collapsed
+    // (and does NOT contain rootEl or headers), zero its gap/padding so N * gap doesn't leave blank space.
+    for (const c of containers) {
+        const p = c.parentElement;
+        if (!p || p === card || containers.has(p)) continue;
+        if (rootEl && (p === rootEl || p.contains(rootEl) || rootEl.contains(p))) continue;
+        if (_isHeaderEl(p)) continue;
+        const allChildrenCollapsed = Array.from(p.children).every(
+            (ch) => containers.has(ch) || ch.dataset?.h3edIoCollapsed === "1"
+        );
+        if (allChildrenCollapsed) {
+            _collapseSlotEl(p);
+        }
+    }
+}
+
+function _recoverAllTrackedDomWidgets() {
+    for (const [n, cfg] of [..._ioRegistry.entries()]) {
+        if (!isLiveGraphNode(n)) {
+            _ioRegistry.delete(n);
+            continue;
+        }
+        cfg.ensureDomVisible();
+        const isCollapsedNow = cfg.readAuthoritativeCollapsed();
+        if (isVueNodesMode()) {
+            cfg.clearCanvasSlotPositionsOnly();
+            n.widgets_start_y = undefined;
+            _applyDomCollapse(n, cfg.getRoot(), isCollapsedNow);
+        }
+        cfg.updateButtonLabel();
+        n.setDirtyCanvas?.(true, true);
+    }
+    app.graph?.setDirtyCanvas?.(true, true);
+}
+
+function _ensureCopyGuard() {
+    if (_copyGuardInstalled || typeof document === "undefined") return;
+    _copyGuardInstalled = true;
+
+    const scheduleRecovery = () => {
+        if (_ioRegistry.size === 0) return;
+        queueMicrotask(_recoverAllTrackedDomWidgets);
+        requestAnimationFrame(_recoverAllTrackedDomWidgets);
+        setTimeout(_recoverAllTrackedDomWidgets, 45);
+    };
+
+    document.addEventListener("copy", scheduleRecovery, true);
+    document.addEventListener(
+        "keydown",
+        (e) => {
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && String(e.key || "").toLowerCase() === "c") {
+                scheduleRecovery();
+            }
+        },
+        true
+    );
+}
+
+function _scheduleSharedIoSync(delayMs = 50) {
+    if (_ioRegistry.size === 0) return;
+    if (_sharedIoTimer) clearTimeout(_sharedIoTimer);
+    _sharedIoTimer = setTimeout(() => {
+        _sharedIoTimer = null;
+        if (!isVueNodesMode()) return;
+        _recoverAllTrackedDomWidgets();
+    }, delayMs);
+}
+
+function _ensureSharedIoObserver() {
+    if (_sharedIoObserver || typeof MutationObserver === "undefined" || typeof document === "undefined") return;
+    const target = document.body || document.documentElement;
+    if (!target) return;
+    _sharedIoObserver = new MutationObserver((mutations) => {
+        if (_ioRegistry.size === 0 || !isVueNodesMode()) return;
+        for (const m of mutations) {
+            if (!m.addedNodes || m.addedNodes.length === 0) continue;
+            for (const added of m.addedNodes) {
+                if (added && added.nodeType === 1) {
+                    _scheduleSharedIoSync(50);
+                    return;
+                }
+            }
+        }
+    });
+    _sharedIoObserver.observe(target, { childList: true, subtree: true });
+}
+
+function installCollapsibleIo(node, rootEl, buttonEl, onStateChanged) {
+    const readAuthoritativeCollapsed = () => {
+        if (typeof node?.__h3edSlotsCollapsed === "boolean") {
+            return node.__h3edSlotsCollapsed;
+        }
+        return false;
+    };
+
+    const writeAuthoritativeCollapsed = (val) => {
+        const next = Boolean(val);
+        if (node) node.__h3edSlotsCollapsed = next;
+        return next;
+    };
+
+    let followupRafId = null;
+    let followupTimerId = null;
+    const cancelFollowups = () => {
+        if (followupRafId !== null) {
+            cancelAnimationFrame(followupRafId);
+            followupRafId = null;
+        }
+        if (followupTimerId !== null) {
+            clearTimeout(followupTimerId);
+            followupTimerId = null;
+        }
+    };
+
+    const getOrigSlotLabel = (slot) => {
+        if (!slot) return "";
+        if (typeof slot.__h3edOrigLabel === "string" && slot.__h3edOrigLabel.trim() !== "") {
+            return slot.__h3edOrigLabel;
+        }
+        const candidate =
+            typeof slot.label === "string" && slot.label.trim() !== ""
+                ? slot.label
+                : String(slot.name || "");
+        slot.__h3edOrigLabel = candidate;
+        return candidate;
+    };
+
+    const ensureDomVisible = () => {
+        if (!isLiveGraphNode(node)) return;
+        if (rootEl && rootEl.style) {
+            if (rootEl.style.display === "none") rootEl.style.display = "flex";
+            if (rootEl.style.visibility === "hidden") rootEl.style.visibility = "visible";
+            if (rootEl.style.opacity === "0") rootEl.style.opacity = "1";
+        }
+    };
+
+    const syncCanvasSlotPositions = () => {
+        if (!node || isVueNodesMode()) return;
+        const nodeW = isSizePair(node.size) && node.size[0] > 0 ? node.size[0] : 800;
+        const titleH =
+            typeof LiteGraph !== "undefined" && LiteGraph.NODE_TITLE_HEIGHT
+                ? LiteGraph.NODE_TITLE_HEIGHT
+                : 30;
+        const cy = -Math.round(titleH * 0.5);
+
+        if (Array.isArray(node.inputs)) {
+            for (const inp of node.inputs) {
+                if (!inp) continue;
+                getOrigSlotLabel(inp);
+                if (!isSizePair(inp.pos)) {
+                    inp.pos = [0, cy];
+                } else {
+                    inp.pos[0] = 0;
+                    inp.pos[1] = cy;
+                }
+                inp.label = " ";
+            }
+        }
+        if (Array.isArray(node.outputs)) {
+            for (const out of node.outputs) {
+                if (!out) continue;
+                getOrigSlotLabel(out);
+                if (!isSizePair(out.pos)) {
+                    out.pos = [nodeW, cy];
+                } else {
+                    out.pos[0] = nodeW;
+                    out.pos[1] = cy;
+                }
+                out.label = " ";
+            }
+        }
+        node.widgets_start_y = 6;
+    };
+
+    const clearCanvasSlotPositionsOnly = () => {
+        if (!node) return;
+        if (Array.isArray(node.inputs)) {
+            for (const inp of node.inputs) {
+                if (!inp) continue;
+                const orig = getOrigSlotLabel(inp);
+                if (inp.pos !== undefined) delete inp.pos;
+                if (inp.label !== orig) inp.label = orig;
+            }
+        }
+        if (Array.isArray(node.outputs)) {
+            for (const out of node.outputs) {
+                if (!out) continue;
+                const orig = getOrigSlotLabel(out);
+                if (out.pos !== undefined) delete out.pos;
+                if (out.label !== orig) out.label = orig;
+            }
+        }
+    };
+
+    const clearCanvasOverrides = () => {
+        if (!node) return;
+        clearCanvasSlotPositionsOnly();
+        if (node.widgets_start_y !== undefined) {
+            node.widgets_start_y = undefined;
+        }
+    };
+
+    const applyCanvasMode = (collapsed) => {
+        if (!isLiveGraphNode(node)) return;
+        if (isVueNodesMode()) {
+            clearCanvasSlotPositionsOnly();
+            node.widgets_start_y = undefined;
+            return;
+        }
+        if (collapsed) {
+            syncCanvasSlotPositions();
+        } else {
+            clearCanvasOverrides();
+        }
+    };
+
+    const countConnections = () => {
+        let inC = 0;
+        let outC = 0;
+        for (const inp of node.inputs || []) {
+            if (inp && inp.link != null) inC++;
+        }
+        for (const out of node.outputs || []) {
+            if (out && Array.isArray(out.links) && out.links.length > 0) outC++;
+        }
+        return { inC, outC };
+    };
+
+    const updateButtonLabel = () => {
+        if (!buttonEl) return;
+        const { inC, outC } = countConnections();
+        const collapsed = readAuthoritativeCollapsed();
+        buttonEl.textContent = `${collapsed ? "▸" : "▾"} I/O (${inC}→${outC})`;
+        buttonEl.title = collapsed
+            ? "Expand input/output slots (click to toggle)"
+            : "Collapse input/output slots to save space (click to toggle)";
+    };
+
+    const registryEntry = {
+        getRoot: () => rootEl,
+        getCollapsed: readAuthoritativeCollapsed,
+        readAuthoritativeCollapsed,
+        updateButtonLabel,
+        clearCanvasSlotPositionsOnly,
+        ensureDomVisible,
+    };
+
+    const registerIfLive = () => {
+        if (isLiveGraphNode(node)) {
+            _ioRegistry.set(node, registryEntry);
+            return true;
+        }
+        return false;
+    };
+
+    const renderCurrentState = (scheduleFollowup = true) => {
+        cancelFollowups();
+        updateButtonLabel();
+
+        if (!registerIfLive()) {
+            if (scheduleFollowup) {
+                followupRafId = requestAnimationFrame(() => {
+                    followupRafId = null;
+                    if (!registerIfLive()) return;
+                    renderCurrentState(false);
+                });
+            }
+            return;
+        }
+
+        const collapsed = readAuthoritativeCollapsed();
+        ensureDomVisible();
+        applyCanvasMode(collapsed);
+        if (isVueNodesMode()) _applyDomCollapse(node, rootEl, collapsed);
+        node.setDirtyCanvas?.(true, true);
+        app.graph?.setDirtyCanvas?.(true, true);
+
+        if (scheduleFollowup) {
+            followupRafId = requestAnimationFrame(() => {
+                followupRafId = null;
+                if (!isLiveGraphNode(node)) return;
+                const cur = readAuthoritativeCollapsed();
+                ensureDomVisible();
+                if (isVueNodesMode()) {
+                    clearCanvasSlotPositionsOnly();
+                    node.widgets_start_y = undefined;
+                    _applyDomCollapse(node, rootEl, cur);
+                } else if (cur) {
+                    syncCanvasSlotPositions();
+                }
+                updateButtonLabel();
+                app.graph?.setDirtyCanvas?.(true, true);
+            });
+            followupTimerId = setTimeout(() => {
+                followupTimerId = null;
+                if (!isLiveGraphNode(node)) return;
+                const cur = readAuthoritativeCollapsed();
+                ensureDomVisible();
+                if (isVueNodesMode()) {
+                    clearCanvasSlotPositionsOnly();
+                    node.widgets_start_y = undefined;
+                    _applyDomCollapse(node, rootEl, cur);
+                } else if (cur) {
+                    syncCanvasSlotPositions();
+                }
+                updateButtonLabel();
+                app.graph?.setDirtyCanvas?.(true, true);
+            }, 60);
+        }
+    };
+
+    if (buttonEl) {
+        buttonEl.addEventListener("pointerdown", (e) => e.stopPropagation());
+        buttonEl.addEventListener("mousedown", (e) => e.stopPropagation());
+        buttonEl.addEventListener("click", (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            const next = !readAuthoritativeCollapsed();
+            writeAuthoritativeCollapsed(next);
+            renderCurrentState(true);
+            onStateChanged?.(next);
+        });
+    }
+
+    registerIfLive();
+    _ensureSharedIoObserver();
+    _ensureCopyGuard();
+
+    const prevGetConnectionPos = node.getConnectionPos;
+    node.getConnectionPos = function (isInput, slotNumber, out) {
+        if (!isVueNodesMode() && isLiveGraphNode(this) && readAuthoritativeCollapsed()) {
+            syncCanvasSlotPositions();
+        }
+        return prevGetConnectionPos ? prevGetConnectionPos.apply(this, arguments) : out;
+    };
+
+    return {
+        applyCollapse: (scheduleFollowup = true) => renderCurrentState(scheduleFollowup),
+        scheduleRestoreCollapse: () => renderCurrentState(true),
+        syncCanvasSlotPositions: () => {
+            if (!isVueNodesMode() && isLiveGraphNode(node)) {
+                if (readAuthoritativeCollapsed()) syncCanvasSlotPositions();
+                else if (node.widgets_start_y !== undefined) clearCanvasOverrides();
+            }
+        },
+        updateButtonLabel,
+        setCollapsed: writeAuthoritativeCollapsed,
+        getCollapsed: readAuthoritativeCollapsed,
+        destroy: () => {
+            cancelFollowups();
+            _ioRegistry.delete(node);
+        },
+    };
+}
+
+function makeSelect(widget, fallbackOptions = [], tip = "") {
+    const sel = document.createElement("select");
+    sel.className = "h3ed-select";
+    if (tip) sel.title = tip;
+    const opts = Array.isArray(widget?.options?.values) ? widget.options.values : fallbackOptions;
+    for (const v of opts) {
+        const o = document.createElement("option");
+        o.value = String(v);
+        o.textContent = String(v);
+        sel.appendChild(o);
+    }
+    if (widget?.value != null) sel.value = String(widget.value);
+    sel.addEventListener("change", () => {
+        if (!widget) return;
+        widget.value = sel.value;
+        widget.callback?.(sel.value);
+    });
+    return sel;
+}
+
+function makeCheckbox(widget, onChange, tip = "") {
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.className = "h3ed-chk";
+    if (tip) chk.title = tip;
+    chk.checked = Boolean(widget?.value);
+    chk.addEventListener("change", () => {
+        if (widget) {
+            widget.value = chk.checked;
+            widget.callback?.(chk.checked);
+        }
+        onChange?.(chk.checked);
+    });
+    return chk;
+}
+
+function makeNumberBox(widget, { min = -Infinity, max = Infinity, step = 1, decimals = 0, fallback = 0, tip = "", onChange } = {}) {
+    const box = document.createElement("div");
+    box.className = "h3ed-num-box";
+    if (tip) box.title = tip;
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.className = "h3ed-num-inp";
+    if (tip) inp.title = tip;
+
+    const fmt = (v) => {
+        const n = Number.isFinite(Number(v)) ? Number(v) : fallback;
+        const c = clamp(n, min, max);
+        return decimals > 0 ? c.toFixed(decimals) : String(Math.round(c));
+    };
+
+    const commit = (raw) => {
+        const parsed = parseFloat(String(raw).replace(",", "."));
+        const val = clamp(Number.isFinite(parsed) ? parsed : fallback, min, max);
+        const rounded = decimals > 0 ? Number(val.toFixed(decimals)) : Math.round(val);
+        inp.value = fmt(rounded);
+        if (widget) {
+            widget.value = rounded;
+            widget.callback?.(rounded);
+        }
+        onChange?.(rounded);
+    };
+
+    inp.value = fmt(widget?.value ?? fallback);
+    inp.addEventListener("change", () => commit(inp.value));
+    inp.addEventListener("blur", () => commit(inp.value));
+
+    let dragStartX = 0;
+    let dragStartVal = 0;
+    let dragging = false;
+    inp.addEventListener("pointerdown", (e) => {
+        if (document.activeElement === inp) return;
+        dragStartX = e.clientX;
+        dragStartVal = Number(widget?.value ?? fallback) || 0;
+        dragging = false;
+        const onMove = (ev) => {
+            const dx = ev.clientX - dragStartX;
+            if (!dragging && Math.abs(dx) < 4) return;
+            dragging = true;
+            const mult = ev.shiftKey ? 5 : 1;
+            const delta = Math.round(dx / 6) * step * mult;
+            commit(dragStartVal + delta);
+        };
+        const onUp = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+            if (dragging) inp.blur();
+            dragging = false;
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+    });
+
+    const arrows = document.createElement("div");
+    arrows.className = "h3ed-num-arrows";
+    const up = document.createElement("div");
+    up.className = "h3ed-num-arrow";
+    up.textContent = "▲";
+    up.onclick = (e) => {
+        const cur = Number(widget?.value ?? fallback) || 0;
+        commit(cur + step * (e.shiftKey ? 5 : 1));
+    };
+    const dn = document.createElement("div");
+    dn.className = "h3ed-num-arrow";
+    dn.textContent = "▼";
+    dn.onclick = (e) => {
+        const cur = Number(widget?.value ?? fallback) || 0;
+        commit(cur - step * (e.shiftKey ? 5 : 1));
+    };
+    arrows.append(up, dn);
+    box.append(inp, arrows);
+    return { box, inp, fmt, sync: () => { if (document.activeElement !== inp) inp.value = fmt(widget?.value ?? fallback); } };
+}
+
+function makeRow(label, controlEl, tip = "") {
+    const row = document.createElement("div");
+    row.className = "h3ed-row";
+    if (tip) row.title = tip;
+    const lbl = document.createElement("span");
+    lbl.className = "h3ed-lbl";
+    lbl.textContent = label;
+    row.append(lbl, controlEl);
+    return row;
+}
+
+const SHUFFLE_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 3 21 3 21 8"></polyline><line x1="4" y1="20" x2="21" y2="3"></line><polyline points="21 16 21 21 16 21"></polyline><line x1="15" y1="15" x2="21" y2="21"></line><line x1="4" y1="4" x2="9" y2="9"></line></svg>`;
+
+function createH3EditUI(node) {
+    injectStylesOnce();
+    cleanseAuxNullProps(node);
+    let state = normalizeState(node.properties?.[PROP_KEY]);
+    node.__h3edSlotsCollapsed = Boolean(state.slotsCollapsed);
+
+    const getWidget = (name) => node.widgets?.find((w) => w.name === name);
+    for (const wName of HIDDEN_WIDGET_NAMES) {
+        hideWidgetSafe(node, wName);
+    }
+    const stateWidget = getWidget("edit_state");
+    const ctrlAfterGen = getWidget("control_after_generate");
+    const wSeed = getWidget("noise_seed");
+
+    if (wSeed && (!wSeed.value || Number(wSeed.value) === 0)) {
+        wSeed.value = rollSeed32();
+    }
+
+    let singleMaskImg = null;
+    let trackMaskImgs = [];
+
+    const syncStateToWidget = () => {
+        cleanseAuxNullProps(node);
+        node.properties = node.properties || {};
+        state.slotsCollapsed = Boolean(node.__h3edSlotsCollapsed);
+        node.properties[PROP_KEY] = { ...state };
+        if (stateWidget) {
+            stateWidget.value = JSON.stringify({
+                videoName: state.videoName,
+                trimStart: state.trimStart,
+                trimEnd: state.trimEnd,
+                filmstripOn: state.filmstripOn,
+                filmstripZoom: state.filmstripZoom,
+                overlayOpacity: state.overlayOpacity,
+                overlayVisible: state.overlayVisible,
+                trackId: state.trackId,
+                activeTab: state.activeTab,
+                seedMode: state.seedMode,
+                slotsCollapsed: state.slotsCollapsed,
+                volume: state.volume,
+                muted: state.muted,
+            });
+        }
+        if (ctrlAfterGen) {
+            ctrlAfterGen.value = state.seedMode === "randomize" ? "randomize" : "fixed";
+        }
+    };
+
+    const root = document.createElement("div");
+    root.className = "h3ed-root";
+    root.addEventListener("wheel", (e) => e.stopPropagation(), { passive: true });
+
+    // =================================================================
+    // Top Status & Progress Bar (with I/O Collapse Button)
+    // =================================================================
+    const topBar = document.createElement("div");
+    topBar.className = "h3ed-topbar";
+
+    const topLeft = document.createElement("div");
+    topLeft.style.cssText = "display:flex;align-items:center;gap:6px;min-width:0;";
+
+    const ioBtn = document.createElement("button");
+    ioBtn.className = "h3ed-io-btn";
+    ioBtn.textContent = "▾ I/O (0→0)";
+
+    const loadBtn = document.createElement("button");
+    loadBtn.className = "h3ed-btn";
+    loadBtn.textContent = "📂 Load Video";
+    loadBtn.title = "Load a video file (MP4 / MOV / WEBM, etc.) — drag & drop onto the preview is also supported";
+    loadBtn.style.cssText = "background:#2563eb;border-color:#3b82f6;color:#fff;font-weight:600;padding:3px 8px;";
+
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.accept = "video/*";
+    fileInput.style.display = "none";
+    loadBtn.onclick = () => fileInput.click();
+
+    const infoLabel = document.createElement("span");
+    infoLabel.style.cssText = "color:#9fb6d8;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+    infoLabel.textContent = "No video loaded";
+
+    topLeft.append(ioBtn, loadBtn, fileInput, infoLabel);
+
+    const statusWrap = document.createElement("div");
+    statusWrap.style.cssText = "display:flex;align-items:center;gap:6px;flex-shrink:0;";
+
+    const statusText = document.createElement("span");
+    statusText.style.cssText = "font-size:10px;color:#8bbce8;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+    statusText.textContent = "Idle";
+
+    const progTrack = document.createElement("div");
+    progTrack.style.cssText = "width:60px;height:6px;background:#0c1016;border-radius:3px;overflow:hidden;border:1px solid #2b364a;";
+    const progFill = document.createElement("div");
+    progFill.style.cssText = "width:0%;height:100%;background:#38bdf8;transition:width 0.15s ease;";
+    progTrack.appendChild(progFill);
+
+    const progPct = document.createElement("span");
+    progPct.style.cssText = "font-size:10px;color:#94a3b8;min-width:26px;text-align:right;";
+    progPct.textContent = "0%";
+
+    statusWrap.append(statusText, progTrack, progPct);
+    topBar.append(topLeft, statusWrap);
+
+    // =================================================================
+    // Main 2-Column Smart Body
+    // =================================================================
+    const mainGrid = document.createElement("div");
+    mainGrid.className = "h3ed-main";
+
+    // ---------------- LEFT COLUMN ----------------
+    const leftCol = document.createElement("div");
+    leftCol.className = "h3ed-left";
+
+    const previewStage = document.createElement("div");
+    previewStage.style.cssText = `
+        position: relative;
+        width: 100%;
+        flex: 1 1 auto;
+        min-height: 140px;
+        background: #0a0d12;
+        border: 1px solid #273143;
+        border-radius: 5px;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+    `;
+
+    const videoEl = document.createElement("video");
+    videoEl.muted = false;
+    videoEl.playsInline = true;
+    videoEl.crossOrigin = "anonymous";
+    videoEl.style.cssText = "max-width:100%;max-height:100%;display:block;object-fit:contain;";
+
+    const overlayCanvas = document.createElement("canvas");
+    overlayCanvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;";
+
+    const dropHint = document.createElement("div");
+    dropHint.style.cssText = "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:11.5px;pointer-events:none;";
+    dropHint.textContent = "Drop MP4 / MOV / WEBM video here";
+
+    previewStage.append(videoEl, overlayCanvas, dropHint);
+
+    const maskWorkCanvas = document.createElement("canvas");
+    const maskTintCanvas = document.createElement("canvas");
+
+    function getActiveMaskImage() {
+        if (!state.overlayVisible) return null;
+        const dur = videoEl.duration || state.videoDuration || 0;
+        if (trackMaskImgs.length > 0 && dur > 0) {
+            const totalF = Math.max(1, state.trackTotalFrames || Math.round(dur * state.fps));
+            const curF = Math.round((videoEl.currentTime / dur) * (totalF - 1));
+            const rel = curF - state.trackStartIdx;
+            if (rel >= 0 && rel < trackMaskImgs.length) return trackMaskImgs[rel];
+            return null;
+        }
+        return singleMaskImg;
+    }
+
+    function renderMaskOverlay() {
+        const stageW = previewStage.clientWidth || 1;
+        const stageH = previewStage.clientHeight || 1;
+        if (overlayCanvas.width !== stageW || overlayCanvas.height !== stageH) {
+            overlayCanvas.width = stageW;
+            overlayCanvas.height = stageH;
+        }
+        const ctx = overlayCanvas.getContext("2d");
+        ctx.clearRect(0, 0, stageW, stageH);
+
+        const mImg = getActiveMaskImage();
+        if (!mImg || !mImg.complete || !mImg.naturalWidth || !videoEl.videoWidth) return;
+
+        const vw = videoEl.videoWidth;
+        const vh = videoEl.videoHeight;
+        const scale = Math.min(stageW / vw, stageH / vh);
+        const drawW = Math.max(1, Math.round(vw * scale));
+        const drawH = Math.max(1, Math.round(vh * scale));
+        const offX = Math.round((stageW - drawW) * 0.5);
+        const offY = Math.round((stageH - drawH) * 0.5);
+
+        const growVal = Number(getWidget("mask_grow")?.value ?? 0) || 0;
+        const blurVal = Number(getWidget("mask_blur")?.value ?? 0) || 0;
+        const invertVal = Boolean(getWidget("mask_invert")?.value);
+        const opacity = clamp(state.overlayOpacity, 0, 1);
+        if (opacity <= 0.001) return;
+
+        const w = Math.min(300, drawW);
+        const h = Math.max(16, Math.round(drawH * (w / drawW)));
+        maskWorkCanvas.width = w;
+        maskWorkCanvas.height = h;
+        const wctx = maskWorkCanvas.getContext("2d", { willReadFrequently: true });
+        wctx.clearRect(0, 0, w, h);
+
+        const scaledBlur = Math.max(0, blurVal * (w / Math.max(1, vw)));
+        wctx.filter = scaledBlur > 0.2 ? `blur(${scaledBlur.toFixed(1)}px)` : "none";
+        wctx.drawImage(mImg, 0, 0, w, h);
+        wctx.filter = "none";
+
+        const imgData = wctx.getImageData(0, 0, w, h);
+        const d = imgData.data;
+        const growBias = clamp(growVal * 3.5, -180, 180);
+        for (let i = 0; i < d.length; i += 4) {
+            let v = clamp(d[i] + growBias, 0, 255);
+            if (invertVal) v = 255 - v;
+            d[i] = 244;
+            d[i + 1] = 63;
+            d[i + 2] = 94;
+            d[i + 3] = Math.round(v * opacity);
+        }
+
+        maskTintCanvas.width = w;
+        maskTintCanvas.height = h;
+        maskTintCanvas.getContext("2d").putImageData(imgData, 0, 0);
+
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(maskTintCanvas, offX, offY, drawW, drawH);
+        ctx.restore();
+    }
+
+    // Filmstrip Trim Bar
+    const trimSection = document.createElement("div");
+    trimSection.style.cssText = "display:flex;flex-direction:column;gap:4px;padding:4px 6px;background:#171d29;border:1px solid #263144;border-radius:5px;flex-shrink:0;";
+
+    const trimCtrlRow = document.createElement("div");
+    trimCtrlRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap;";
+
+    const playCtrlLeft = document.createElement("div");
+    playCtrlLeft.style.cssText = "display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;";
+    const curTimeEl = document.createElement("span");
+    curTimeEl.style.cssText = "font-size:10px;color:#dce4f2;font-variant-numeric:tabular-nums;white-space:nowrap;";
+    curTimeEl.title = "Current playback position / total duration";
+    curTimeEl.textContent = "0.00s / 0.00s";
+    const rangeInfoEl = document.createElement("span");
+    rangeInfoEl.style.cssText = "font-size:10px;color:#93c5fd;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+    rangeInfoEl.title = "Trimmed range start/end time and frame count (→ snapped H3 17k+5 frame grid)";
+    rangeInfoEl.textContent = "Trim: 0.00s–0.00s (0f)";
+    playCtrlLeft.append(curTimeEl, rangeInfoEl);
+
+    const trimCtrlRight = document.createElement("div");
+    trimCtrlRight.style.cssText = "display:flex;align-items:center;gap:3px;";
+    const filmToggleBtn = document.createElement("button");
+    filmToggleBtn.className = "h3ed-btn";
+    filmToggleBtn.title = "Toggle filmstrip frame thumbnails ON / OFF";
+    const zoomOutBtn = document.createElement("button");
+    zoomOutBtn.className = "h3ed-btn";
+    zoomOutBtn.textContent = "-";
+    zoomOutBtn.title = "Decrease filmstrip thumbnail density";
+    const zoomResetBtn = document.createElement("button");
+    zoomResetBtn.className = "h3ed-btn";
+    zoomResetBtn.title = "Reset filmstrip zoom to 1.0x";
+    const zoomInBtn = document.createElement("button");
+    zoomInBtn.className = "h3ed-btn";
+    zoomInBtn.textContent = "+";
+    zoomInBtn.title = "Increase filmstrip thumbnail density";
+    const allRangeBtn = document.createElement("button");
+    allRangeBtn.className = "h3ed-btn";
+    allRangeBtn.textContent = "All";
+    allRangeBtn.title = "Reset trim range to full video (0%–100%)";
+    trimCtrlRight.append(filmToggleBtn, zoomOutBtn, zoomResetBtn, zoomInBtn, allRangeBtn);
+    trimCtrlRow.append(playCtrlLeft, trimCtrlRight);
+
+    const trimArea = document.createElement("div");
+    trimArea.title = "Click to seek / Drag left & right handles to trim / Shift+Click to snap nearest trim edge";
+    trimArea.style.cssText = "position:relative;width:100%;height:38px;background:#0c1016;border:1px solid #2d394e;border-radius:4px;overflow:hidden;cursor:pointer;";
+
+    const filmCanvas = document.createElement("canvas");
+    filmCanvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;display:block;";
+    const leftDim = document.createElement("div");
+    leftDim.style.cssText = "position:absolute;top:0;bottom:0;left:0;background:rgba(5,8,14,0.68);pointer-events:none;";
+    const rightDim = document.createElement("div");
+    rightDim.style.cssText = "position:absolute;top:0;bottom:0;right:0;background:rgba(5,8,14,0.68);pointer-events:none;";
+    const selBox = document.createElement("div");
+    selBox.style.cssText = "position:absolute;top:0;bottom:0;border-top:2px solid #38bdf8;border-bottom:2px solid #38bdf8;box-sizing:border-box;pointer-events:none;";
+
+    const makeHandle = (side) => {
+        const h = document.createElement("div");
+        h.title = side === "left" ? "Drag to adjust trim start" : "Drag to adjust trim end";
+        h.style.cssText = `
+            position:absolute;top:0;bottom:0;width:12px;background:#38bdf8;cursor:ew-resize;z-index:4;
+            display:flex;align-items:center;justify-content:center;
+            border-radius:${side === "left" ? "3px 0 0 3px" : "0 3px 3px 0"};
+        `;
+        h.innerHTML = `<div style="width:2px;height:14px;background:#0b1220;border-radius:1px;"></div>`;
+        return h;
+    };
+    const leftHandle = makeHandle("left");
+    const rightHandle = makeHandle("right");
+    const playhead = document.createElement("div");
+    playhead.style.cssText = "position:absolute;top:0;bottom:0;width:2px;background:#f43f5e;pointer-events:none;z-index:5;";
+
+    trimArea.append(filmCanvas, leftDim, rightDim, selBox, leftHandle, rightHandle, playhead);
+
+    // Playback Controls Bar (matches jvX-Video Loader / jvX-Preview Video / jvX-Audio Loader)
+    const controlsBar = document.createElement("div");
+    controlsBar.style.cssText = "display:flex;align-items:center;gap:6px;";
+
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "h3ed-btn";
+    playBtn.textContent = "▶";
+    playBtn.title = "Play / Pause within the trimmed range";
+    playBtn.style.cssText = "min-width:26px;text-align:center;flex-shrink:0;";
+
+    const seekSlider = document.createElement("input");
+    seekSlider.type = "range";
+    seekSlider.min = "0";
+    seekSlider.max = "1000";
+    seekSlider.step = "1";
+    seekSlider.value = "0";
+    seekSlider.title = "Seek video position";
+    seekSlider.style.cssText = "flex:1 1 auto;min-width:60px;height:14px;cursor:pointer;accent-color:#38bdf8;";
+
+    const muteBtn = document.createElement("button");
+    muteBtn.type = "button";
+    muteBtn.className = "h3ed-btn";
+    muteBtn.textContent = "🔊";
+    muteBtn.title = "Toggle preview audio mute";
+    muteBtn.style.cssText = "min-width:26px;text-align:center;flex-shrink:0;";
+
+    const volSlider = document.createElement("input");
+    volSlider.type = "range";
+    volSlider.min = "0";
+    volSlider.max = "100";
+    volSlider.step = "1";
+    volSlider.value = String(Math.round(state.volume * 100));
+    volSlider.title = "Preview audio volume";
+    volSlider.style.cssText = "width:64px;height:14px;cursor:pointer;accent-color:#38bdf8;flex-shrink:0;";
+
+    for (const el of [playBtn, seekSlider, muteBtn, volSlider]) {
+        el.addEventListener("pointerdown", (e) => e.stopPropagation());
+        el.addEventListener("mousedown", (e) => e.stopPropagation());
+    }
+
+    controlsBar.append(playBtn, seekSlider, muteBtn, volSlider);
+    trimSection.append(trimCtrlRow, trimArea, controlsBar);
+
+    const stripVideo = document.createElement("video");
+    stripVideo.muted = true;
+    stripVideo.playsInline = true;
+    stripVideo.crossOrigin = "anonymous";
+    let stripJobId = 0;
+
+    async function drawFilmstrip() {
+        const w = Math.max(120, trimArea.clientWidth || 320);
+        const h = Math.max(24, trimArea.clientHeight || 38);
+        filmCanvas.width = w;
+        filmCanvas.height = h;
+        const ctx = filmCanvas.getContext("2d");
+        ctx.fillStyle = "#0c1016";
+        ctx.fillRect(0, 0, w, h);
+
+        if (!state.filmstripOn) {
+            ctx.strokeStyle = "#263246";
+            for (let i = 1; i < 16; i++) {
+                const x = Math.round((w * i) / 16) + 0.5;
+                ctx.beginPath();
+                ctx.moveTo(x, h * 0.25);
+                ctx.lineTo(x, h * 0.75);
+                ctx.stroke();
+            }
+            return;
+        }
+        const srcUrl = videoEl.src;
+        const dur = videoEl.duration || state.videoDuration || 0;
+        if (!srcUrl || !dur || !isFinite(dur)) return;
+
+        const jobId = ++stripJobId;
+        if (stripVideo.src !== srcUrl) {
+            stripVideo.src = srcUrl;
+            await new Promise((resolve) => {
+                const done = () => {
+                    stripVideo.removeEventListener("loadedmetadata", done);
+                    stripVideo.removeEventListener("error", done);
+                    resolve();
+                };
+                stripVideo.addEventListener("loadedmetadata", done);
+                stripVideo.addEventListener("error", done);
+            });
+        }
+        if (jobId !== stripJobId || !stripVideo.videoWidth) return;
+
+        const aspect = stripVideo.videoWidth / Math.max(1, stripVideo.videoHeight);
+        const baseTileW = Math.max(22, Math.round(h * aspect));
+        const tileW = Math.max(16, Math.round(baseTileW / clamp(state.filmstripZoom, 0.5, 4.0)));
+        const count = Math.min(44, Math.max(4, Math.ceil(w / tileW)));
+        const stepW = w / count;
+
+        for (let i = 0; i < count; i++) {
+            if (jobId !== stripJobId) return;
+            const t = count === 1 ? 0 : (i / (count - 1)) * Math.max(0.01, dur - 0.04);
+            await new Promise((resolve) => {
+                const onSeeked = () => {
+                    stripVideo.removeEventListener("seeked", onSeeked);
+                    resolve();
+                };
+                stripVideo.addEventListener("seeked", onSeeked);
+                try {
+                    stripVideo.currentTime = clamp(t, 0, Math.max(0, dur - 0.02));
+                } catch {
+                    stripVideo.removeEventListener("seeked", onSeeked);
+                    resolve();
+                }
+            });
+            if (jobId !== stripJobId) return;
+            ctx.drawImage(stripVideo, Math.floor(i * stepW), 0, Math.ceil(stepW) + 1, h);
+        }
+    }
+
+    // SAM 3.1 Bar
+    const samBar = document.createElement("div");
+    samBar.style.cssText = "display:flex;flex-direction:column;gap:4px;padding:5px 6px;background:#171d29;border:1px solid #263144;border-radius:5px;flex-shrink:0;";
+
+    const samRow1 = document.createElement("div");
+    samRow1.style.cssText = "display:flex;align-items:center;gap:4px;";
+
+    const wSamPrompt = getWidget("sam3_prompt");
+    const samPromptInput = document.createElement("input");
+    samPromptInput.type = "text";
+    samPromptInput.placeholder = "SAM 3.1 mask target (e.g. person, car, jacket)...";
+    samPromptInput.title = "Target object for SAM 3.1 segmentation (leave empty to edit the full frame)";
+    samPromptInput.value = String(wSamPrompt?.value ?? "");
+    samPromptInput.style.cssText = "flex:1;min-width:60px;height:22px;padding:0 6px;background:#0d1118;color:#e2e8f0;border:1px solid #2c384e;border-radius:4px;font-size:10.5px;outline:none;user-select:text;";
+    samPromptInput.addEventListener("input", () => {
+        if (wSamPrompt) wSamPrompt.value = samPromptInput.value;
+    });
+
+    const previewMaskBtn = document.createElement("button");
+    previewMaskBtn.className = "h3ed-btn";
+    previewMaskBtn.textContent = "🎯 Preview";
+    previewMaskBtn.title = "Segment the current preview frame with SAM 3.1";
+    previewMaskBtn.style.cssText = "background:#0e7490;border-color:#06b6d4;color:#fff;";
+
+    const trackMaskBtn = document.createElement("button");
+    trackMaskBtn.className = "h3ed-btn";
+    trackMaskBtn.textContent = "🎬 Track";
+    trackMaskBtn.title = "Track SAM 3.1 mask across all frames in the trimmed range and cache it";
+    trackMaskBtn.style.cssText = "background:#6d28d9;border-color:#8b5cf6;color:#fff;";
+
+    const clearMaskBtn = document.createElement("button");
+    clearMaskBtn.className = "h3ed-btn";
+    clearMaskBtn.textContent = "✕";
+    clearMaskBtn.title = "Clear SAM 3.1 prompt, preview, and cached mask";
+
+    samRow1.append(samPromptInput, previewMaskBtn, trackMaskBtn, clearMaskBtn);
+
+    const samRow2 = document.createElement("div");
+    samRow2.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10px;color:#94a3b8;";
+
+    const overlayToggleBtn = document.createElement("button");
+    overlayToggleBtn.className = "h3ed-btn";
+    overlayToggleBtn.title = "Toggle mask overlay visibility on the video preview";
+
+    const opWrap = document.createElement("label");
+    opWrap.style.cssText = "display:flex;align-items:center;gap:4px;";
+    opWrap.title = "Mask overlay opacity in the preview (does not affect generation output)";
+    opWrap.textContent = "Opacity";
+    const opSlider = document.createElement("input");
+    opSlider.type = "range";
+    opSlider.min = "0";
+    opSlider.max = "1";
+    opSlider.step = "0.05";
+    opSlider.value = String(state.overlayOpacity);
+    opSlider.style.cssText = "width:64px;cursor:pointer;accent-color:#f43f5e;";
+    opWrap.appendChild(opSlider);
+
+    const samStatus = document.createElement("span");
+    samStatus.style.cssText = "color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;text-align:right;";
+    samStatus.textContent = "SAM 3.1 ready";
+
+    samRow2.append(overlayToggleBtn, opWrap, samStatus);
+    samBar.append(samRow1, samRow2);
+
+    // Edit Prompt Box
+    const promptWrap = document.createElement("div");
+    promptWrap.style.cssText = "display:flex;flex-direction:column;gap:3px;flex-shrink:0;";
+    const promptHead = document.createElement("div");
+    promptHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;font-size:10px;color:#9fb2cc;";
+    const promptBadge = document.createElement("span");
+    promptBadge.style.cssText = "font-size:9.5px;color:#38bdf8;";
+    promptHead.append(Object.assign(document.createElement("span"), { textContent: "Edit Prompt" }), promptBadge);
+
+    const wPrompt = getWidget("prompt");
+    const promptTa = document.createElement("textarea");
+    promptTa.className = "h3ed-prompt-ta";
+    promptTa.placeholder = "Describe the edit (auto-prefixed with 'vfx_edit:' in AddGuide mode)...";
+    promptTa.title = "Edit instruction prompt ('vfx_edit:' is automatically prepended in AddGuide mode if omitted)";
+    promptTa.value = String(wPrompt?.value ?? "");
+    promptTa.addEventListener("input", () => {
+        if (wPrompt) wPrompt.value = promptTa.value;
+    });
+    promptWrap.append(promptHead, promptTa);
+
+    leftCol.append(previewStage, trimSection, samBar, promptWrap);
+
+    // ---------------- RIGHT COLUMN: Folder-Tab Settings Panel ----------------
+    const rightCol = document.createElement("div");
+    rightCol.className = "h3ed-right";
+
+    const tabStrip = document.createElement("div");
+    tabStrip.className = "h3ed-tabstrip";
+    tabStrip.setAttribute("role", "tablist");
+
+    const tabEdit = document.createElement("div");
+    tabEdit.className = "h3ed-tab";
+    tabEdit.setAttribute("role", "tab");
+    tabEdit.textContent = "Edit / Mask";
+    tabEdit.title = "Edit mode, built-in Edit LoRA, and SAM 3.1 mask settings";
+
+    const tabSamp = document.createElement("div");
+    tabSamp.className = "h3ed-tab";
+    tabSamp.setAttribute("role", "tab");
+    tabSamp.textContent = "Sampler / Ctx";
+    tabSamp.title = "Pass 1 sampler, seed, and native Context Windows settings";
+
+    const tabOut = document.createElement("div");
+    tabOut.className = "h3ed-tab";
+    tabOut.setAttribute("role", "tab");
+    tabOut.textContent = "Up / Out";
+    tabOut.title = "Pass 2 Latent Upscale, Deflicker, audio, and output scope settings";
+
+    tabStrip.append(tabEdit, tabSamp, tabOut);
+
+    const paneEdit = document.createElement("div");
+    paneEdit.className = "h3ed-pane";
+    const paneSamp = document.createElement("div");
+    paneSamp.className = "h3ed-pane";
+    const paneOut = document.createElement("div");
+    paneOut.className = "h3ed-pane";
+
+    // -- Tab 1: Edit / Mask --
+    const tipEditMode = "Editing pipeline: addguide_edit (recommended, preserves motion strictly) / refvideo_no_lora (no LoRA) / latent_inpaint (mask-only latent inpaint)";
+    const tipVfxLora = "Built-in Edit LoRA applied internally in addguide_edit mode";
+    const tipVfxStr = "Strength of the built-in Edit LoRA (1.00 recommended). Drag horizontally to adjust";
+    const tipSamCkpt = "Native SAM 3.1 checkpoint loaded internally via CheckpointLoaderSimple";
+    const tipSamThr = "Detection score threshold for SAM 3.1 (0.50 default; lower detects more, higher is stricter)";
+    const tipMaskMode = "Mask application: post_composite (recommended, natural lighting) / latent_mask (freeze outside during sampling) / both / off (full frame)";
+    const tipMaskGrow = "Expand (+) or shrink (-) SAM 3.1 mask in pixels (reflected live in preview)";
+    const tipMaskBlur = "Gaussian feather radius for mask edges (reflected live in preview)";
+    const tipMaskInv = "Invert the SAM 3.1 mask to edit outside the target object";
+
+    const selEditMode = makeSelect(getWidget("edit_mode"), ["addguide_edit", "refvideo_no_lora", "latent_inpaint"], tipEditMode);
+    const selVfxLora = makeSelect(getWidget("vfx_lora_name"), ["None"], tipVfxLora);
+    const numVfxStr = makeNumberBox(getWidget("vfx_lora_strength"), { min: 0, max: 2, step: 0.05, decimals: 2, fallback: 1.0, tip: tipVfxStr });
+
+    const selSamCkpt = makeSelect(getWidget("sam3_checkpoint"), ["None"], tipSamCkpt);
+    const numSamThr = makeNumberBox(getWidget("sam3_threshold"), { min: 0.05, max: 0.99, step: 0.05, decimals: 2, fallback: 0.50, tip: tipSamThr });
+    const selMaskMode = makeSelect(getWidget("mask_apply_mode"), ["post_composite", "latent_mask", "both", "off"], tipMaskMode);
+    const numMaskGrow = makeNumberBox(getWidget("mask_grow"), { min: -64, max: 64, step: 1, decimals: 0, fallback: 4, tip: tipMaskGrow, onChange: () => renderMaskOverlay() });
+    const numMaskBlur = makeNumberBox(getWidget("mask_blur"), { min: 0, max: 64, step: 0.5, decimals: 1, fallback: 6.0, tip: tipMaskBlur, onChange: () => renderMaskOverlay() });
+    const chkMaskInv = makeCheckbox(getWidget("mask_invert"), () => renderMaskOverlay(), tipMaskInv);
+
+    const rVfxLora = makeRow("Edit LoRA", selVfxLora, tipVfxLora);
+    const rVfxStr = makeRow("LoRA Str", numVfxStr.box, tipVfxStr);
+    const rSamThr = makeRow("SAM Threshold", numSamThr.box, tipSamThr);
+    const rMaskGrow = makeRow("Mask Grow", numMaskGrow.box, tipMaskGrow);
+    const rMaskBlur = makeRow("Mask Blur", numMaskBlur.box, tipMaskBlur);
+    const rMaskInv = makeRow("Mask Invert", chkMaskInv, tipMaskInv);
+
+    paneEdit.append(
+        Object.assign(document.createElement("div"), { className: "h3ed-sec-title", textContent: "Edit Mode & LoRA" }),
+        makeRow("Edit Mode", selEditMode, tipEditMode),
+        rVfxLora,
+        rVfxStr,
+        Object.assign(document.createElement("div"), { className: "h3ed-div" }),
+        Object.assign(document.createElement("div"), { className: "h3ed-sec-title", textContent: "SAM 3.1 Mask" }),
+        makeRow("SAM 3.1 Ckpt", selSamCkpt, tipSamCkpt),
+        rSamThr,
+        makeRow("Mask Apply", selMaskMode, tipMaskMode),
+        rMaskGrow,
+        rMaskBlur,
+        rMaskInv
+    );
+
+    // -- Tab 2: Sampler / Context Windows --
+    const tipDraft = "Pass 1 draft resolution scale. auto_960 caps the long edge to 960px and restores original size in Pass 2";
+    const tipSampler = "Sampler algorithm (res_multistep recommended for MiniMax-H3)";
+    const tipSched = "Noise scheduler (simple recommended)";
+    const tipSteps = "Number of sampling steps for Pass 1";
+    const tipCfg = "Classifier-Free Guidance scale (1.0 recommended for MiniMax-H3)";
+    const tipDenoise = "Pass 1 denoise strength (1.00 recommended for AddGuide)";
+    const tipSeed = "Sampling random seed (32-bit integer)";
+    const tipCwEn = "Enable ComfyUI native Context Windows (STATIC_STANDARD, not CCW)";
+    const tipCwLen = "Native H3 context window length in frames (17k+5 grid, default 124 = 37 lat)";
+    const tipCwOv = "Native H3 context window overlap in frames (17k+5 grid, default 39 = 12 lat)";
+    const tipCwFuse = "Overlap blending method (pyramid / overlap-linear / flat)";
+    const tipCwFree = "Enable FreeNoise for improved temporal consistency across windows";
+
+    const selDraft = makeSelect(getWidget("draft_scale"), ["auto_960", "0.5", "0.67", "0.75", "1.0"], tipDraft);
+    const selSampler = makeSelect(getWidget("sampler_name"), [], tipSampler);
+    const selSched = makeSelect(getWidget("scheduler"), [], tipSched);
+    const numSteps = makeNumberBox(getWidget("steps"), { min: 1, max: 100, step: 1, decimals: 0, fallback: 8, tip: tipSteps });
+    const numCfg = makeNumberBox(getWidget("cfg"), { min: 0, max: 30, step: 0.1, decimals: 1, fallback: 1.0, tip: tipCfg });
+    const numDenoise = makeNumberBox(getWidget("denoise"), { min: 0, max: 1, step: 0.01, decimals: 2, fallback: 1.0, tip: tipDenoise });
+
+    const seedWrap = document.createElement("div");
+    seedWrap.className = "h3ed-seed-wrap";
+    const seedInp = document.createElement("input");
+    seedInp.type = "text";
+    seedInp.className = "h3ed-seed-inp";
+    seedInp.title = tipSeed;
+    seedInp.value = String(Math.floor(Number(wSeed?.value ?? 0)));
+    seedInp.addEventListener("change", () => {
+        const v = Math.max(0, Math.floor(Number(seedInp.value) || 0));
+        seedInp.value = String(v);
+        if (wSeed) wSeed.value = v;
+    });
+
+    const seedShuffleBtn = document.createElement("button");
+    seedShuffleBtn.className = "h3ed-seed-btn";
+    seedShuffleBtn.innerHTML = SHUFFLE_SVG;
+    seedShuffleBtn.onclick = (e) => {
+        if (e.shiftKey) {
+            const rnd = rollSeed32();
+            seedInp.value = String(rnd);
+            if (wSeed) wSeed.value = rnd;
+            return;
+        }
+        const nextRand = state.seedMode !== "randomize";
+        state.seedMode = nextRand ? "randomize" : "fixed";
+        if (nextRand) {
+            const rnd = rollSeed32();
+            seedInp.value = String(rnd);
+            if (wSeed) wSeed.value = rnd;
+        }
+        syncSettingsUI();
+        syncStateToWidget();
+    };
+    seedWrap.append(seedInp, seedShuffleBtn);
+
+    const chkCw = makeCheckbox(getWidget("enable_context_windows"), () => syncSettingsUI(), tipCwEn);
+    const numCwLen = makeNumberBox(getWidget("context_length"), { min: 22, max: 257, step: 17, decimals: 0, fallback: 124, tip: tipCwLen });
+    const numCwOv = makeNumberBox(getWidget("context_overlap"), { min: 5, max: 128, step: 17, decimals: 0, fallback: 39, tip: tipCwOv });
+    const selCwFuse = makeSelect(getWidget("context_fuse_method"), ["pyramid", "overlap-linear", "flat"], tipCwFuse);
+    const chkCwFree = makeCheckbox(getWidget("context_freenoise"), null, tipCwFree);
+
+    const rCwLen = makeRow("Ctx Length", numCwLen.box, tipCwLen);
+    const rCwOv = makeRow("Ctx Overlap", numCwOv.box, tipCwOv);
+    const rCwFuse = makeRow("Fuse Method", selCwFuse, tipCwFuse);
+    const rCwFree = makeRow("FreeNoise", chkCwFree, tipCwFree);
+
+    paneSamp.append(
+        Object.assign(document.createElement("div"), { className: "h3ed-sec-title", textContent: "Pass 1 Sampler" }),
+        makeRow("Draft Scale", selDraft, tipDraft),
+        makeRow("Sampler", selSampler, tipSampler),
+        makeRow("Scheduler", selSched, tipSched),
+        makeRow("Steps", numSteps.box, tipSteps),
+        makeRow("CFG", numCfg.box, tipCfg),
+        makeRow("Denoise", numDenoise.box, tipDenoise),
+        makeRow("Seed", seedWrap, tipSeed),
+        Object.assign(document.createElement("div"), { className: "h3ed-div" }),
+        Object.assign(document.createElement("div"), { className: "h3ed-sec-title", textContent: "Native Context Windows" }),
+        makeRow("Enable Ctx", chkCw, tipCwEn),
+        rCwLen,
+        rCwOv,
+        rCwFuse,
+        rCwFree
+    );
+
+    // -- Tab 3: Upscale / Deflicker / Output --
+    const tipUpEn = "Upscale Pass 1 draft latent back to original video resolution via MiniMaxH3LatentUpscaleWithModel and run Pass 2 refine";
+    const tipUpSteps = "Pass 2 refine steps after Latent Upscale (2–4 recommended)";
+    const tipUpDen = "Pass 2 refine denoise strength (0.25–0.45 recommended)";
+    const tipDefEn = "Reduce temporal flicker using VideoDeflicker (auto-skipped if optical_flow_model is unconnected)";
+    const tipDefStr = "VideoDeflicker blending strength (1.00 default)";
+    const tipAudio = "Output audio source: keep_original (original video audio) / generated_h3 (H3 generated audio) / mute";
+    const tipScope = "Output scope: splice_full_video (splice edited range back into original video) / edited_segment_only (trimmed range only)";
+    const tipSnap = "Pad trimmed segment to H3 17k+5 frame grid during generation, then trim back to exact original length";
+
+    const chkUp = makeCheckbox(getWidget("enable_latent_upscale"), () => syncSettingsUI(), tipUpEn);
+    const numUpSteps = makeNumberBox(getWidget("upscale_steps"), { min: 1, max: 50, step: 1, decimals: 0, fallback: 3, tip: tipUpSteps });
+    const numUpDen = makeNumberBox(getWidget("upscale_denoise"), { min: 0, max: 1, step: 0.05, decimals: 2, fallback: 0.30, tip: tipUpDen });
+
+    const chkDef = makeCheckbox(getWidget("enable_deflicker"), () => syncSettingsUI(), tipDefEn);
+    const numDefStr = makeNumberBox(getWidget("deflicker_strength"), { min: 0, max: 1, step: 0.05, decimals: 2, fallback: 1.0, tip: tipDefStr });
+
+    const selAudio = makeSelect(getWidget("audio_mode"), ["keep_original", "generated_h3", "mute"], tipAudio);
+    const selScope = makeSelect(getWidget("output_scope"), ["splice_full_video", "edited_segment_only"], tipScope);
+    const chkSnap = makeCheckbox(getWidget("snap_17k5"), null, tipSnap);
+
+    const rUpSteps = makeRow("Up Steps", numUpSteps.box, tipUpSteps);
+    const rUpDen = makeRow("Up Denoise", numUpDen.box, tipUpDen);
+    const rDefStr = makeRow("Deflicker Str", numDefStr.box, tipDefStr);
+
+    paneOut.append(
+        Object.assign(document.createElement("div"), { className: "h3ed-sec-title", textContent: "Pass 2 Latent Upscale" }),
+        makeRow("Latent Upscale", chkUp, tipUpEn),
+        rUpSteps,
+        rUpDen,
+        Object.assign(document.createElement("div"), { className: "h3ed-div" }),
+        Object.assign(document.createElement("div"), { className: "h3ed-sec-title", textContent: "Deflicker & Output" }),
+        makeRow("Deflicker", chkDef, tipDefEn),
+        rDefStr,
+        makeRow("Audio Mode", selAudio, tipAudio),
+        makeRow("Output Scope", selScope, tipScope),
+        makeRow("Snap 17k+5", chkSnap, tipSnap)
+    );
+
+    rightCol.append(tabStrip, paneEdit, paneSamp, paneOut);
+    mainGrid.append(leftCol, rightCol);
+    root.append(topBar, mainGrid);
+
+    function setTab(tabKey) {
+        state.activeTab = tabKey;
+        tabEdit.classList.toggle("active", tabKey === "edit");
+        tabSamp.classList.toggle("active", tabKey === "sampler");
+        tabOut.classList.toggle("active", tabKey === "output");
+        tabEdit.setAttribute("aria-selected", String(tabKey === "edit"));
+        tabSamp.setAttribute("aria-selected", String(tabKey === "sampler"));
+        tabOut.setAttribute("aria-selected", String(tabKey === "output"));
+        paneEdit.classList.toggle("active", tabKey === "edit");
+        paneSamp.classList.toggle("active", tabKey === "sampler");
+        paneOut.classList.toggle("active", tabKey === "output");
+        syncStateToWidget();
+    }
+    tabEdit.onclick = () => setTab("edit");
+    tabSamp.onclick = () => setTab("sampler");
+    tabOut.onclick = () => setTab("output");
+
+    function syncSettingsUI() {
+        let mode = String(getWidget("edit_mode")?.value ?? "addguide_edit");
+        if (mode === "addguide_vfx_edit") { mode = "addguide_edit"; const wm = getWidget("edit_mode"); if (wm) wm.value = "addguide_edit"; }
+        selEditMode.value = mode;
+
+        const promptLinked = isInputConnected(node, "prompt_input");
+        promptTa.disabled = promptLinked;
+        promptTa.classList.toggle("linked", promptLinked);
+        promptBadge.classList.toggle("h3ed-prompt-badge-linked", promptLinked);
+        if (promptLinked) {
+            promptTa.placeholder = "Controlled by external prompt_input socket...";
+            promptTa.title = "External prompt_input is connected (overrides this Edit Prompt box)";
+            promptBadge.textContent = mode === "addguide_edit"
+                ? "● prompt_input linked (auto: vfx_edit:)"
+                : "● prompt_input linked";
+        } else {
+            promptTa.placeholder = "Describe the edit (auto-prefixed with 'vfx_edit:' in AddGuide mode)...";
+            promptTa.title = "Edit instruction prompt ('vfx_edit:' is automatically prepended in AddGuide mode if omitted)";
+            promptBadge.textContent = mode === "addguide_edit" ? "auto: vfx_edit:" : mode;
+        }
+
+        const loraDim = mode !== "addguide_edit";
+        rVfxLora.classList.toggle("dimmed", loraDim);
+        rVfxStr.classList.toggle("dimmed", loraDim);
+
+        const maskOff = String(getWidget("mask_apply_mode")?.value ?? "post_composite") === "off";
+        for (const el of [rSamThr, rMaskGrow, rMaskBlur, rMaskInv]) el.classList.toggle("dimmed", maskOff);
+
+        const cwOn = Boolean(getWidget("enable_context_windows")?.value);
+        chkCw.checked = cwOn;
+        for (const el of [rCwLen, rCwOv, rCwFuse, rCwFree]) el.classList.toggle("dimmed", !cwOn);
+
+        const upOn = Boolean(getWidget("enable_latent_upscale")?.value);
+        chkUp.checked = upOn;
+        for (const el of [rUpSteps, rUpDen]) el.classList.toggle("dimmed", !upOn);
+
+        const defOn = Boolean(getWidget("enable_deflicker")?.value);
+        chkDef.checked = defOn;
+        rDefStr.classList.toggle("dimmed", !defOn);
+
+        const isRand = state.seedMode === "randomize";
+        seedShuffleBtn.classList.toggle("rand", isRand);
+        seedShuffleBtn.title = isRand
+            ? "Auto-randomize ON (click to fix seed, Shift+click to roll now)"
+            : "Seed Fixed (click to enable auto-randomize, Shift+click to roll now)";
+
+        for (const nb of [numVfxStr, numSamThr, numMaskGrow, numMaskBlur, numSteps, numCfg, numDenoise, numCwLen, numCwOv, numUpSteps, numUpDen, numDefStr]) {
+            nb.sync();
+        }
+        if (document.activeElement !== seedInp) seedInp.value = String(Math.floor(Number(wSeed?.value ?? 0)));
+        if (document.activeElement !== promptTa) promptTa.value = String(wPrompt?.value ?? "");
+        if (document.activeElement !== samPromptInput) samPromptInput.value = String(wSamPrompt?.value ?? "");
+
+        selVfxLora.value = String(getWidget("vfx_lora_name")?.value ?? "None");
+        selSamCkpt.value = String(getWidget("sam3_checkpoint")?.value ?? "None");
+        selMaskMode.value = String(getWidget("mask_apply_mode")?.value ?? "post_composite");
+        chkMaskInv.checked = Boolean(getWidget("mask_invert")?.value);
+        selDraft.value = String(getWidget("draft_scale")?.value ?? "auto_960");
+        selSampler.value = String(getWidget("sampler_name")?.value ?? selSampler.value);
+        selSched.value = String(getWidget("scheduler")?.value ?? selSched.value);
+        selCwFuse.value = String(getWidget("context_fuse_method")?.value ?? "pyramid");
+        chkCwFree.checked = Boolean(getWidget("context_freenoise")?.value);
+        selAudio.value = String(getWidget("audio_mode")?.value ?? "keep_original");
+        selScope.value = String(getWidget("output_scope")?.value ?? "splice_full_video");
+        chkSnap.checked = Boolean(getWidget("snap_17k5")?.value);
+    }
+
+    selEditMode.addEventListener("change", syncSettingsUI);
+    selMaskMode.addEventListener("change", syncSettingsUI);
+
+    function updateTrimUI() {
+        const s = clamp(state.trimStart, 0, 0.99);
+        const e = clamp(state.trimEnd, s + 0.01, 1.0);
+        state.trimStart = s;
+        state.trimEnd = e;
+
+        leftDim.style.width = `${s * 100}%`;
+        rightDim.style.width = `${(1 - e) * 100}%`;
+        selBox.style.left = `${s * 100}%`;
+        selBox.style.width = `${(e - s) * 100}%`;
+        leftHandle.style.left = `clamp(0px, calc(${s * 100}% - 6px), calc(100% - 12px))`;
+        rightHandle.style.left = `clamp(0px, calc(${e * 100}% - 6px), calc(100% - 12px))`;
+
+        const dur = videoEl.duration || state.videoDuration || 0;
+        const fps = state.fps || 24;
+        const t0 = s * dur;
+        const t1 = e * dur;
+        const segFrames = Math.max(0, Math.round((t1 - t0) * fps));
+        const snapped = segFrames <= 5 ? 5 : 17 * Math.ceil((segFrames - 5) / 17) + 5;
+        rangeInfoEl.textContent = `Trim: ${t0.toFixed(2)}s–${t1.toFixed(2)}s (${segFrames}f→${snapped}f)`;
+
+        filmToggleBtn.textContent = state.filmstripOn ? "🎞 ON" : "🎞 OFF";
+        zoomResetBtn.textContent = `${state.filmstripZoom.toFixed(1)}x`;
+        overlayToggleBtn.textContent = state.overlayVisible ? "Mask: ON" : "Mask: OFF";
+
+        if (state.videoName) {
+            const dimTxt = state.videoWidth ? `${state.videoWidth}x${state.videoHeight}` : "";
+            infoLabel.textContent = `${state.videoName} (${dimTxt} • ${dur.toFixed(1)}s)`;
+            infoLabel.title = infoLabel.textContent;
+        } else {
+            infoLabel.textContent = "No video loaded";
+        }
+        syncStateToWidget();
+    }
+
+    let isSeekingSlider = false;
+
+    function syncAudioControls() {
+        const vol = clamp(Number(state.volume ?? 1.0), 0.0, 1.0);
+        const muted = Boolean(state.muted);
+        videoEl.volume = vol;
+        videoEl.muted = muted;
+        muteBtn.textContent = (muted || vol <= 0.001) ? "🔇" : "🔊";
+        if (document.activeElement !== volSlider) {
+            volSlider.value = String(Math.round(vol * 100));
+        }
+    }
+
+    function updatePlayhead() {
+        const dur = videoEl.duration || state.videoDuration || 0;
+        const cur = dur > 0 ? clamp(videoEl.currentTime || 0, 0, dur) : 0;
+        const frac = dur > 0 ? clamp(cur / dur, 0, 1) : 0;
+        playhead.style.left = `${frac * 100}%`;
+        curTimeEl.textContent = `${cur.toFixed(2)}s / ${dur.toFixed(2)}s`;
+        if (!isSeekingSlider) {
+            seekSlider.value = String(Math.round(frac * 1000));
+        }
+        renderMaskOverlay();
+    }
+
+    function attachVideoByName(name) {
+        state.videoName = name || "";
+        dropHint.style.display = name ? "none" : "flex";
+        singleMaskImg = null;
+        trackMaskImgs = [];
+        state.trackId = "";
+        if (name) {
+            videoEl.src = buildViewUrl(name);
+            videoEl.load();
+        } else {
+            videoEl.removeAttribute("src");
+            videoEl.load();
+        }
+        updateTrimUI();
+    }
+
+    async function handleFileSelect(file) {
+        if (!file) return;
+        statusText.textContent = "Uploading...";
+        try {
+            const uploadedName = await uploadVideoFile(file);
+            attachVideoByName(uploadedName);
+            statusText.textContent = "Loaded";
+        } catch (err) {
+            statusText.textContent = "Upload error";
+            console.error(`[${EXT_NAME}]`, err);
+        }
+    }
+
+    fileInput.onchange = async (e) => {
+        const f = e.target.files?.[0];
+        if (f) await handleFileSelect(f);
+        fileInput.value = "";
+    };
+
+    previewStage.addEventListener("dragover", (e) => { e.preventDefault(); previewStage.style.borderColor = "#38bdf8"; });
+    previewStage.addEventListener("dragleave", () => { previewStage.style.borderColor = "#273143"; });
+    previewStage.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        previewStage.style.borderColor = "#273143";
+        const f = e.dataTransfer?.files?.[0];
+        if (f) await handleFileSelect(f);
+    });
+
+    videoEl.addEventListener("loadedmetadata", () => {
+        state.videoDuration = videoEl.duration || 0;
+        state.videoWidth = videoEl.videoWidth || 0;
+        state.videoHeight = videoEl.videoHeight || 0;
+        updateTrimUI();
+        updatePlayhead();
+        drawFilmstrip();
+    });
+
+    videoEl.addEventListener("timeupdate", () => {
+        const dur = videoEl.duration || 0;
+        if (dur > 0 && !videoEl.paused && videoEl.currentTime >= state.trimEnd * dur) {
+            videoEl.currentTime = state.trimStart * dur;
+        }
+        updatePlayhead();
+    });
+
+    videoEl.addEventListener("play", () => { playBtn.textContent = "⏸"; });
+    videoEl.addEventListener("pause", () => { playBtn.textContent = "▶"; });
+
+    playBtn.onclick = () => {
+        if (!videoEl.src) return;
+        const dur = videoEl.duration || 0;
+        if (videoEl.paused) {
+            if (dur > 0 && (videoEl.currentTime < state.trimStart * dur || videoEl.currentTime >= state.trimEnd * dur)) {
+                videoEl.currentTime = state.trimStart * dur;
+            }
+            videoEl.play().catch(() => {});
+        } else {
+            videoEl.pause();
+        }
+    };
+    seekSlider.addEventListener("input", () => {
+        isSeekingSlider = true;
+        const dur = videoEl.duration || state.videoDuration || 0;
+        if (dur > 0) {
+            const frac = clamp((Number(seekSlider.value) || 0) / 1000, 0, 1);
+            videoEl.currentTime = frac * dur;
+            updatePlayhead();
+        }
+    });
+    const endSeekSlider = () => { isSeekingSlider = false; };
+    seekSlider.addEventListener("change", endSeekSlider);
+    seekSlider.addEventListener("pointerup", endSeekSlider);
+
+    muteBtn.onclick = () => {
+        state.muted = !state.muted;
+        if (!state.muted && state.volume <= 0.001) {
+            state.volume = 1.0;
+        }
+        syncAudioControls();
+        syncStateToWidget();
+    };
+    volSlider.addEventListener("input", () => {
+        const v = clamp((Number(volSlider.value) || 0) / 100, 0.0, 1.0);
+        state.volume = v;
+        if (v > 0.001 && state.muted) {
+            state.muted = false;
+        }
+        syncAudioControls();
+        syncStateToWidget();
+    });
+    filmToggleBtn.onclick = () => { state.filmstripOn = !state.filmstripOn; updateTrimUI(); drawFilmstrip(); };
+    zoomOutBtn.onclick = () => { state.filmstripZoom = clamp(state.filmstripZoom - 0.5, 0.5, 4.0); updateTrimUI(); drawFilmstrip(); };
+    zoomResetBtn.onclick = () => { state.filmstripZoom = 1.0; updateTrimUI(); drawFilmstrip(); };
+    zoomInBtn.onclick = () => { state.filmstripZoom = clamp(state.filmstripZoom + 0.5, 0.5, 4.0); updateTrimUI(); drawFilmstrip(); };
+    allRangeBtn.onclick = () => { state.trimStart = 0.0; state.trimEnd = 1.0; updateTrimUI(); };
+
+    overlayToggleBtn.onclick = () => { state.overlayVisible = !state.overlayVisible; updateTrimUI(); renderMaskOverlay(); };
+    opSlider.oninput = () => { state.overlayOpacity = parseFloat(opSlider.value) || 0; syncStateToWidget(); renderMaskOverlay(); };
+
+    let draggingSide = null;
+    const onPointerMove = (e) => {
+        if (!draggingSide) return;
+        const rect = trimArea.getBoundingClientRect();
+        const frac = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+        const dur = videoEl.duration || 0;
+        if (draggingSide === "left") {
+            state.trimStart = Math.min(frac, state.trimEnd - 0.02);
+            if (dur > 0) videoEl.currentTime = state.trimStart * dur;
+        } else {
+            state.trimEnd = Math.max(frac, state.trimStart + 0.02);
+            if (dur > 0) videoEl.currentTime = state.trimEnd * dur;
+        }
+        updateTrimUI();
+        updatePlayhead();
+    };
+    const onPointerUp = () => {
+        draggingSide = null;
+        window.removeEventListener("pointermove", onPointerMove, true);
+        window.removeEventListener("pointerup", onPointerUp, true);
+        window.removeEventListener("pointercancel", onPointerUp, true);
+    };
+    const startDrag = (side, e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        draggingSide = side;
+        window.addEventListener("pointermove", onPointerMove, true);
+        window.addEventListener("pointerup", onPointerUp, true);
+        window.addEventListener("pointercancel", onPointerUp, true);
+    };
+    for (const h of [leftHandle, rightHandle]) {
+        h.addEventListener("mousedown", (e) => e.stopPropagation());
+    }
+    leftHandle.addEventListener("pointerdown", (e) => startDrag("left", e));
+    rightHandle.addEventListener("pointerdown", (e) => startDrag("right", e));
+
+    trimArea.addEventListener("mousedown", (e) => e.stopPropagation());
+    trimArea.addEventListener("pointerdown", (e) => {
+        if (e.target === leftHandle || e.target === rightHandle) return;
+        e.stopPropagation();
+        const rect = trimArea.getBoundingClientRect();
+        const frac = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+        const dur = videoEl.duration || 0;
+        if (e.shiftKey) {
+            if (Math.abs(frac - state.trimStart) <= Math.abs(frac - state.trimEnd)) {
+                state.trimStart = Math.min(frac, state.trimEnd - 0.02);
+            } else {
+                state.trimEnd = Math.max(frac, state.trimStart + 0.02);
+            }
+            updateTrimUI();
+        }
+        if (dur > 0) {
+            videoEl.currentTime = frac * dur;
+            updatePlayhead();
+        }
+    });
+
+    previewMaskBtn.onclick = async () => {
+        if (!state.videoName) { samStatus.textContent = "Load video first"; return; }
+        const promptStr = samPromptInput.value.trim();
+        if (!promptStr) { samStatus.textContent = "Enter SAM prompt"; return; }
+        previewMaskBtn.disabled = true;
+        samStatus.textContent = "SAM 3.1 preview...";
+        try {
+            const resp = await api.fetchApi("/h3_edit/sam3_preview", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    video_name: state.videoName,
+                    time_sec: videoEl.currentTime || 0,
+                    sam3_checkpoint: String(getWidget("sam3_checkpoint")?.value ?? "None"),
+                    sam3_prompt: promptStr,
+                    sam3_threshold: Number(getWidget("sam3_threshold")?.value ?? 0.50),
+                }),
+            });
+            const data = await resp.json();
+            if (!data.ok) throw new Error(data.error || "Preview failed");
+            const img = new Image();
+            img.onload = () => {
+                singleMaskImg = img;
+                trackMaskImgs = [];
+                state.trackId = "";
+                samStatus.textContent = `Frame #${data.frame_idx} masked`;
+                syncStateToWidget();
+                renderMaskOverlay();
+            };
+            img.src = data.mask_png;
+        } catch (err) {
+            samStatus.textContent = `Err: ${err.message}`;
+        } finally {
+            previewMaskBtn.disabled = false;
+        }
+    };
+
+    trackMaskBtn.onclick = async () => {
+        if (!state.videoName) { samStatus.textContent = "Load video first"; return; }
+        const promptStr = samPromptInput.value.trim();
+        if (!promptStr) { samStatus.textContent = "Enter SAM prompt"; return; }
+        trackMaskBtn.disabled = true;
+        samStatus.textContent = "Tracking range...";
+        try {
+            const resp = await api.fetchApi("/h3_edit/sam3_track", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    video_name: state.videoName,
+                    trim_start: state.trimStart,
+                    trim_end: state.trimEnd,
+                    sam3_checkpoint: String(getWidget("sam3_checkpoint")?.value ?? "None"),
+                    sam3_prompt: promptStr,
+                    sam3_threshold: Number(getWidget("sam3_threshold")?.value ?? 0.50),
+                }),
+            });
+            const data = await resp.json();
+            if (!data.ok) throw new Error(data.error || "Track failed");
+
+            state.trackId = data.track_id;
+            state.trackStartIdx = data.start_idx;
+            state.trackEndIdx = data.end_idx;
+            state.trackTotalFrames = data.total_frames;
+            state.trackFps = data.fps || 24;
+            state.fps = data.fps || state.fps;
+            trackMaskImgs = (data.preview_masks || []).map((b64) => {
+                const im = new Image();
+                im.src = b64;
+                return im;
+            });
+            if (trackMaskImgs[0]) trackMaskImgs[0].onload = () => renderMaskOverlay();
+            samStatus.textContent = `Tracked ${data.count}f (${data.start_idx}–${data.end_idx})`;
+            updateTrimUI();
+            renderMaskOverlay();
+        } catch (err) {
+            samStatus.textContent = `Err: ${err.message}`;
+        } finally {
+            trackMaskBtn.disabled = false;
+        }
+    };
+
+    clearMaskBtn.onclick = () => {
+        singleMaskImg = null;
+        trackMaskImgs = [];
+        state.trackId = "";
+        samPromptInput.value = "";
+        if (wSamPrompt) {
+            wSamPrompt.value = "";
+            wSamPrompt.callback?.("");
+        }
+        samStatus.textContent = "Mask & prompt cleared";
+        syncStateToWidget();
+        renderMaskOverlay();
+    };
+
+    // Collapsible I/O Controller
+    const ioCtrl = installCollapsibleIo(node, root, ioBtn, () => syncStateToWidget());
+
+    const prevOnAdded = node.onAdded;
+    node.onAdded = function () {
+        const r = prevOnAdded?.apply(this, arguments);
+        syncSettingsUI();
+        ioCtrl.scheduleRestoreCollapse();
+        return r;
+    };
+
+    const prevOnConnectionsChange = node.onConnectionsChange;
+    node.onConnectionsChange = function () {
+        const r = prevOnConnectionsChange?.apply(this, arguments);
+        ioCtrl.updateButtonLabel();
+        syncSettingsUI();
+        return r;
+    };
+
+    const prevOnResize = node.onResize;
+    node.onResize = function () {
+        const r = prevOnResize?.apply(this, arguments);
+        if (!isVueNodesMode()) ioCtrl.syncCanvasSlotPositions();
+        return r;
+    };
+
+    const prevOnDrawBackground = node.onDrawBackground;
+    node.onDrawBackground = function () {
+        if (!isVueNodesMode()) ioCtrl.syncCanvasSlotPositions();
+        return prevOnDrawBackground?.apply(this, arguments);
+    };
+
+    const prevOnSerialize = node.onSerialize;
+    node.onSerialize = function (o) {
+        syncStateToWidget();
+        cleanseAuxNullProps(this);
+        const r = prevOnSerialize?.apply(this, arguments);
+        if (o && typeof o === "object") {
+            if (this.properties?.[PROP_KEY]) {
+                o.properties = o.properties || {};
+                o.properties[PROP_KEY] = { ...this.properties[PROP_KEY] };
+            }
+            if (o.properties) {
+                for (const k of ["aux_id", "cnr_id", "ver"]) {
+                    if (o.properties[k] === null) delete o.properties[k];
+                }
+            }
+        }
+        return r;
+    };
+
+    const onProgress = (ev) => {
+        const d = ev?.detail || {};
+        if (d.node_id !== undefined && String(d.node_id) !== String(node.id)) return;
+        const pct = Math.round(clamp(Number(d.progress) || 0, 0, 1) * 100);
+        statusText.textContent = String(d.stage || "Processing...");
+        statusText.style.color = pct >= 100 ? "#6ee7b7" : "#93c5fd";
+        progFill.style.width = `${pct}%`;
+        progPct.textContent = `${pct}%`;
+        if (document.activeElement !== seedInp && wSeed) {
+            seedInp.value = String(Math.floor(Number(wSeed.value ?? 0)));
+        }
+    };
+    api?.addEventListener?.("h3_edit_progress", onProgress);
+
+    const resizeObs = new ResizeObserver(() => {
+        renderMaskOverlay();
+        if (state.videoName) drawFilmstrip();
+    });
+    resizeObs.observe(root);
+
+    const prevOnConfigure = node.onConfigure;
+    node.onConfigure = function () {
+        const r = prevOnConfigure?.apply(this, arguments);
+        cleanseAuxNullProps(this);
+        for (const wName of HIDDEN_WIDGET_NAMES) hideWidgetSafe(this, wName);
+        let loaded = this.properties?.[PROP_KEY];
+        if (stateWidget?.value) {
+            try { loaded = { ...(loaded || {}), ...JSON.parse(stateWidget.value) }; } catch {}
+        }
+        state = normalizeState(loaded);
+        ioCtrl.setCollapsed(Boolean(state.slotsCollapsed));
+        opSlider.value = String(state.overlayOpacity);
+        syncAudioControls();
+        setTab(state.activeTab);
+        syncSettingsUI();
+        if (state.videoName) attachVideoByName(state.videoName);
+        else updateTrimUI();
+        ioCtrl.scheduleRestoreCollapse();
+        return r;
+    };
+
+    const prevOnRemoved = node.onRemoved;
+    node.onRemoved = function () {
+        onPointerUp();
+        ioCtrl.destroy();
+        resizeObs.disconnect();
+        api?.removeEventListener?.("h3_edit_progress", onProgress);
+        return prevOnRemoved?.apply(this, arguments);
+    };
+
+    const domWidget = node.addDOMWidget("h3_edit_ui", "H3_EDIT_UI", root, {
+        serialize: false,
+        hideOnZoom: false,
+    });
+    // Constant minimum size (no node.size dependency -> zero infinite-growth loop in Nodes 1.0)
+    domWidget.computeSize = (width) => [Math.max(620, Number(width) || 620), 420];
+    domWidget.computeLayoutSize = function () {
+        if (this.options?.hideOnZoom && app.canvas?.ds?.scale < 0.5) {
+            return { minHeight: 0, maxHeight: 0, minWidth: 0 };
+        }
+        return {
+            minHeight: 420,
+            maxHeight: undefined,
+            minWidth: 620,
+            maxWidth: undefined,
+        };
+    };
+
+    // Nodes 1.0 Canvas height follow: fill remaining vertical space without affecting Nodes 2.0
+    const origDraw = domWidget.draw;
+    domWidget.draw = function (ctx, n, widgetWidth, y, widgetHeight) {
+        if (!isVueNodesMode()) {
+            const nodeH = Number(n?.size?.[1]) || 620;
+            const availH = Math.max(360, Math.floor(nodeH - y - 10));
+            root.style.height = `${availH}px`;
+            root.style.width = "100%";
+            if (typeof origDraw === "function") {
+                return origDraw.call(this, ctx, n, widgetWidth, y, availH);
+            }
+            return;
+        }
+        // In Nodes 2.0, let CSS flex stretch handle height cleanly
+        root.style.height = "100%";
+        root.style.width = "100%";
+        if (typeof origDraw === "function") {
+            return origDraw.call(this, ctx, n, widgetWidth, y, widgetHeight);
+        }
+    };
+
+    setTab(state.activeTab);
+    syncAudioControls();
+    syncSettingsUI();
+    if (state.videoName) attachVideoByName(state.videoName);
+    else updateTrimUI();
+    ioCtrl.scheduleRestoreCollapse();
+
+    return domWidget;
+}
+
+app.registerExtension({
+    name: EXT_NAME,
+    async beforeRegisterNodeDef(nodeType, nodeData) {
+        if (nodeData.name !== TARGET_NODE) return;
+        const origOnCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            const r = origOnCreated?.apply(this, arguments);
+            createH3EditUI(this);
+            this.setSize?.([800, 620]);
+            return r;
+        };
+    },
+});
